@@ -35,6 +35,7 @@ from broker.connectors.native import NativeConnector
 from broker.connectors.registry import ConnectorRegistry
 from broker.middleware.admin_guard import AdminTunnelGuardMiddleware
 from broker.middleware.auth import BrokerAuthMiddleware
+from broker.middleware.encoded_slash_guard import EncodedSlashGuardMiddleware
 from broker.models.connection import AppConnection
 from broker.services.api_key_store import BrokerKeyStore, ConnectTokenStore
 from broker.services.auth_store_interfaces import (
@@ -484,11 +485,17 @@ app.add_middleware(
     get_connector_names=ConnectorRegistry.list_names,
 )
 
-# Admin tunnel guard — registered LAST so it runs OUTERMOST: /admin requests that
+# Admin tunnel guard — registered after the auth layer so it runs outside it: /admin requests that
 # arrived through the Cloudflare tunnel are 404'd before any other layer sees
 # them. The admin plane is local-only (ssh -L over Tailscale); this keeps the
 # internet-facing tunnel from re-exposing /admin. See admin_guard.py.
 app.add_middleware(AdminTunnelGuardMiddleware)
+# Encoded-slash guard: registered last so it is the OUTERMOST layer. A %2F in the
+# path is refused before anything routes it — the edge (Cloudflare Access/WAF)
+# matches paths with %2F still encoded, while uvicorn decodes it, so
+# /oauth%2Fauthorize would otherwise skip an edge gate on /oauth/authorize.
+# See encoded_slash_guard.py.
+app.add_middleware(EncodedSlashGuardMiddleware)
 
 
 # =============================================================================
