@@ -13,6 +13,7 @@ broker:
     - gitlab     # Native, auth_mode=none — read_api PAT via GITLAB_TOKEN (see src/connectors/gitlab/SETUP.md)
     - adzuna     # Native, auth_mode=none — app_id/app_key jobs API (see src/connectors/adzuna/SETUP.md)
     - lifebot    # Native, auth_mode=none — read-only health summaries via LIFEBOT_API_URL + LIFEBOT_AGENT_KEY (see src/connectors/lifebot/SETUP.md)
+    - icloud_mail  # Native, auth_mode=none — read-only IMAP; app-specific password from Secret Manager at runtime (see src/connectors/icloud_mail/SETUP.md)
   admin_key: ${BROKER_ADMIN_KEY}           # For /admin/* endpoints (X-Admin-Key header)
   encryption_keys:
     - ${BROKER_ENCRYPTION_KEY}
