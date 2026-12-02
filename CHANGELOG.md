@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+
+- **Fail-closed consent gate (`broker.oauth.consent_access_gate`).** The inbound OAuth consent page (`/oauth/authorize`) has no login of its own. When the broker sits behind a Cloudflare Access application covering that path, set `consent_access_gate: {team_domain, audience, allowed_emails}`. The broker then verifies the `Cf-Access-Jwt-Assertion` header itself: RS256 against the team's published keys, audience, issuer, expiry, `type == "app"` (Cloudflare's login redirect exposes a signed `type: meta` token for the same app), an email, and an optional email allowlist. It refuses consent with 403 otherwise, so a deleted, loosened or side-stepped edge gate fails closed. Unset keeps the previous behaviour.
+- **Cross-site consent submissions are refused.** `POST /oauth/authorize` returns 403 when `Origin` is not the broker's public origin, or when `Sec-Fetch-Site` reports a cross-site or same-site submission. Requests carrying neither header (non-browser clients) are unaffected. This blocks a malicious page from submitting Approve in a signed-in browser.
+
 ### Fixed
 
 - **`./start mcp-config` / `connect` now print the broker's public URL for connector URLs.** The `claude mcp add-json` URL and the `oauth url` are built from `broker.public_url` (the externally-reachable address, e.g. behind Cloudflare) instead of the admin `--broker-url` (typically `localhost`), so the printed config is usable from any client — claude.ai, Cursor, an operator laptop — not just on the host running the CLI. Falls back to `--broker-url` when `public_url` is unset.

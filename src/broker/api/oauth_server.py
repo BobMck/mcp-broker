@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable
 from http import HTTPStatus
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -37,6 +37,7 @@ from broker.models.inbound_auth import (
     RotatedTokenPair,
     TokenResponse,
 )
+from broker.services.access_jwt import AccessJwtError, AccessJwtVerifier
 from broker.services.auth_store_interfaces import DCRRateLimiter, InboundAuthStore
 from broker.services.inbound_auth_store import (
     InvalidGrantError,
@@ -76,6 +77,11 @@ _VALID_CODE_CHALLENGE_METHOD = "S256"
 
 # RFC 7591 §2.3 — public clients send token_endpoint_auth_method="none".
 _PUBLIC_CLIENT_AUTH_METHOD = "none"
+
+# Header Cloudflare Access adds for visitors it authenticated (consent gate).
+_ACCESS_JWT_HEADER = "cf-access-jwt-assertion"
+# Sec-Fetch-Site values that are NOT a cross-site form submission.
+_SAME_ORIGIN_FETCH_SITES = frozenset({"same-origin", "none"})
 
 
 # Consent page is intentionally minimal — without an identity layer it's a
@@ -242,6 +248,15 @@ class OAuthServerEndpoints:
         # ``public_url`` carries the operator's trailing slash for OAuth-callback
         # concatenation; we want the bare issuer form here.
         self._public_url = public_url.rstrip("/")
+        public = urlsplit(self._public_url)
+        self._public_origin = f"{public.scheme}://{public.netloc}"
+        # Fail-closed consent gate: only built when the operator configured one.
+        gate = config.consent_access_gate
+        self._access_verifier = (
+            AccessJwtVerifier(gate.team_domain, gate.audience, list(gate.allowed_emails))
+            if gate is not None
+            else None
+        )
         # Default to the process-local in-memory limiter so single-instance
         # behaviour is unchanged; the lifespan injects a Firestore-backed limiter
         # when ``store.backend == "firestore"`` so the cap holds across instances.
@@ -302,6 +317,9 @@ class OAuthServerEndpoints:
         """RFC 6749 §4.1.1 authorization request — render consent HTML on success."""
         if not self._config.enabled:
             return _not_found()
+        denied = await self._consent_gate(request)
+        if denied is not None:
+            return denied
         params = dict(request.query_params)
         client_or_error = await self._resolve_pre_redirect(params)
         if isinstance(client_or_error, Response):
@@ -327,6 +345,9 @@ class OAuthServerEndpoints:
         """Consent submission — mints code + redirects, or redirects with error."""
         if not self._config.enabled:
             return _not_found()
+        denied = self._cross_site_refusal(request) or await self._consent_gate(request)
+        if denied is not None:
+            return denied
         body = await request.form()
         if _has_duplicate_form_params(body):
             # Duplicates void the request (RFC 6749 §3.1). 400 pre-redirect:
@@ -779,6 +800,45 @@ class OAuthServerEndpoints:
 
     # --- INTERNAL: rate-limit key ---
 
+    async def _consent_gate(self, request: Request) -> Response | None:
+        """Fail-closed identity check: require a valid Cloudflare Access app JWT.
+
+        No-op unless ``consent_access_gate`` is configured. The JWT never reaches
+        the audit log; only the short rejection reason does.
+        """
+        if self._access_verifier is None:
+            return None
+        token = request.headers.get(_ACCESS_JWT_HEADER, "")
+        try:
+            await self._access_verifier.verify(token)
+        except AccessJwtError as exc:
+            audit_log_oauth_event(
+                "authorize_gate_denied", reason=str(exc), ip=self._client_ip(request)
+            )
+            return _forbidden_html(
+                "Sign-in required: open this page through the broker's Cloudflare Access login."
+            )
+        return None
+
+    def _cross_site_refusal(self, request: Request) -> Response | None:
+        """Refuse consent POSTs submitted from another site (CSRF).
+
+        Browsers always send ``Origin`` on a cross-origin POST, and ``Sec-Fetch-Site``
+        on modern engines; the genuine consent form posts from the broker's own
+        origin. Requests carrying neither (non-browser clients) cannot be a
+        cross-site forgery and pass.
+        """
+        origin = request.headers.get("origin")
+        if origin is not None:
+            cross_site = origin.rstrip("/") != self._public_origin
+        else:
+            fetch_site = request.headers.get("sec-fetch-site")
+            cross_site = fetch_site is not None and fetch_site not in _SAME_ORIGIN_FETCH_SITES
+        if not cross_site:
+            return None
+        audit_log_oauth_event("authorize_cross_site_denied", ip=self._client_ip(request))
+        return _forbidden_html("Cross-site consent submissions are not allowed.")
+
     def _client_ip(self, request: Request) -> str:
         """Resolve the rate-limit key for a request.
 
@@ -838,6 +898,15 @@ def _bad_request_html(description: str) -> Response:
         f"<p>{html.escape(description)}</p></body></html>"
     )
     return HTMLResponse(body, status_code=HTTPStatus.BAD_REQUEST, headers=_CONSENT_HEADERS)
+
+
+def _forbidden_html(description: str) -> Response:
+    """Consent-gate refusals: HTML 403, same security headers as the consent page."""
+    body = (
+        "<!DOCTYPE html><html><body><h1>Authorization request refused</h1>"
+        f"<p>{html.escape(description)}</p></body></html>"
+    )
+    return HTMLResponse(body, status_code=HTTPStatus.FORBIDDEN, headers=_CONSENT_HEADERS)
 
 
 def _redirect_with_error(redirect_uri: str, state: str, error: str) -> Response:
