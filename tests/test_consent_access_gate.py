@@ -15,6 +15,7 @@ signatures, endpoints and SQLite store are real.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -232,10 +233,10 @@ async def test_email_match_is_case_insensitive(store, jwks_route) -> None:
     ).status_code == 200
 
 
-async def test_empty_allowed_emails_accepts_any_access_identity(store, jwks_route) -> None:
-    endpoints = _endpoints(store, _gate(allowed_emails=[]))
+async def test_mixed_case_allowlist_entry_is_normalized(store, jwks_route) -> None:
+    endpoints = _endpoints(store, _gate(allowed_emails=["Alice@Example.com"]))
     client_id = await _client_id(endpoints)
-    token = _jwt(_claims(email="someone@example.com"))
+    token = _jwt(_claims(email="alice@example.com"))
     assert (
         await endpoints.authorize_get(_get(_params(client_id), _jwt_header(token)))
     ).status_code == 200
@@ -431,8 +432,168 @@ async def test_same_origin_or_non_browser_approve_is_allowed(
         pytest.param({"team_domain": "acme-team.cloudflareaccess.com/x"}, id="path-included"),
         pytest.param({"audience": "short"}, id="audience-too-short"),
         pytest.param({"unexpected": True}, id="extra-key"),
+        pytest.param({"allowed_emails": []}, id="empty-allowlist-would-not-fail-closed"),
+        pytest.param({"allowed_emails": ["straße@example.com"]}, id="non-ascii-entry"),
+        pytest.param({"allowed_emails": ["no-at-sign"]}, id="not-an-email"),
+        pytest.param({"allowed_emails": [" alice@example.com"]}, id="whitespace"),
     ],
 )
 def test_gate_config_rejects_bad_values(overrides: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         _gate(**overrides)
+
+
+# === REVIEW REGRESSIONS (2026-12-02 adversarial review) ===
+
+
+def _jwt_raw_payload(payload_json: str) -> str:
+    """Sign an arbitrary (possibly non-standard) JSON payload with the trusted key."""
+    header = _b64(json.dumps({"alg": "RS256", "kid": KID, "typ": "JWT"}).encode())
+    signing_input = f"{header}.{_b64(payload_json.encode())}"
+    signature = _KEY.sign(signing_input.encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{signing_input}.{_b64(signature)}"
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "1e309"])
+@pytest.mark.parametrize("claim", ["exp", "nbf", "iat"])
+async def test_signed_non_finite_time_claims_are_refused(
+    store, jwks_route, claim: str, literal: str
+) -> None:
+    claims = json.dumps(_claims()).replace(f'"{claim}": ', f'"{claim}": {literal}, "_was": ', 1)
+    token = _jwt_raw_payload(claims)
+    endpoints = _endpoints(store, _gate())
+    client_id = await _client_id(endpoints)
+    post = await endpoints.authorize_post(
+        _post(_params(client_id), _jwt_header(token) | {"origin": PUBLIC_ORIGIN})
+    )
+    assert post.status_code == 403
+    assert _codes(store) == 0
+
+
+async def test_real_meta_token_shape_is_refused_even_if_type_were_faked(store, jwks_route) -> None:
+    # Shape of the genuine Cloudflare-signed meta token exposed by the login redirect
+    # (observed live): string aud, no iss/email/sub, extra redirect bookkeeping.
+    now = int(time.time())
+    meta = {
+        "type": "meta",
+        "aud": AUD,
+        "hostname": "broker.example.com",
+        "redirect_url": "/oauth/authorize",
+        "service_token_status": False,
+        "is_warp": False,
+        "is_gateway": False,
+        "exp": now + 300,
+        "nbf": now,
+        "iat": now,
+        "auth_status": "NONE",
+        "real_country": "GB",
+        "app_session_hash": "f" * 64,
+    }
+    endpoints = _endpoints(store, _gate())
+    client_id = await _client_id(endpoints)
+    for claims in (meta, meta | {"type": "app"}):  # type faked: still no iss/email
+        response = await endpoints.authorize_get(
+            _get(_params(client_id), _jwt_header(_jwt(claims)))
+        )
+        assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param({"keys": {"kid": KID}}, id="keys-is-object"),
+        pytest.param({"keys": ["not-a-jwk", 3, None]}, id="keys-are-scalars"),
+        pytest.param(["keys"], id="document-is-list"),
+        pytest.param({"keys": [{"kty": "RSA", "kid": KID, "n": 5, "e": "AQAB"}]}, id="n-not-str"),
+        pytest.param({"keys": [{"kty": "EC", "kid": KID, "x": "a", "y": "b"}]}, id="no-rsa-keys"),
+    ],
+)
+async def test_malformed_jwks_fails_closed_with_403(store, document: Any) -> None:
+    endpoints = _endpoints(store, _gate())
+    client_id = await _client_id(endpoints)
+    with respx.mock() as router:
+        router.get(CERTS_URL).mock(return_value=httpx.Response(200, json=document))
+        response = await endpoints.authorize_get(_get(_params(client_id), _jwt_header(_jwt())))
+    assert response.status_code == 403
+
+
+async def test_failed_key_fetch_backs_off_instead_of_refetching_per_request(store) -> None:
+    endpoints = _endpoints(store, _gate())
+    client_id = await _client_id(endpoints)
+    with respx.mock() as router:
+        route = router.get(CERTS_URL).mock(return_value=httpx.Response(503))
+        for _ in range(10):
+            response = await endpoints.authorize_get(_get(_params(client_id), _jwt_header(_jwt())))
+            assert response.status_code == 403
+    assert route.call_count == 1
+
+
+async def test_concurrent_cold_requests_share_one_key_fetch(store) -> None:
+    endpoints = _endpoints(store, _gate())
+    verifier = endpoints._access_verifier
+    assert verifier is not None
+    with respx.mock() as router:
+        route = router.get(CERTS_URL).mock(
+            return_value=httpx.Response(200, json=_jwks((KID, _KEY)))
+        )
+        results = await asyncio.gather(*(verifier.verify(_jwt()) for _ in range(10)))
+    assert len(results) == 10
+    assert route.call_count == 1
+
+
+async def test_concurrent_requests_during_key_rotation_are_all_accepted(store) -> None:
+    endpoints = _endpoints(store, _gate())
+    verifier = endpoints._access_verifier
+    assert verifier is not None
+    with respx.mock() as router:
+        route = router.get(CERTS_URL).mock(
+            side_effect=[
+                httpx.Response(200, json=_jwks((KID, _KEY))),
+                httpx.Response(200, json=_jwks((KID, _KEY), ("kid-new", _OTHER_KEY))),
+            ]
+        )
+        await verifier.verify(_jwt())  # warm the cache with the old key set
+        rotated = _jwt(key=_OTHER_KEY, kid="kid-new")
+        results = await asyncio.gather(*(verifier.verify(rotated) for _ in range(5)))
+    assert len(results) == 5
+    assert route.call_count == 2
+
+
+async def test_cached_keys_survive_a_failed_refresh_but_not_forever(store) -> None:
+    endpoints = _endpoints(store, _gate())
+    client_id = await _client_id(endpoints)
+    verifier = endpoints._access_verifier
+    assert verifier is not None
+    with respx.mock() as router:
+        router.get(CERTS_URL).mock(
+            side_effect=[httpx.Response(200, json=_jwks((KID, _KEY))), httpx.Response(503)]
+        )
+        assert (
+            await endpoints.authorize_get(_get(_params(client_id), _jwt_header(_jwt())))
+        ).status_code == 200
+        verifier._fetched_at -= 2 * 3600  # cache expired; the refresh will now fail
+        stale_ok = await endpoints.authorize_get(_get(_params(client_id), _jwt_header(_jwt())))
+        verifier._fetched_at -= 24 * 3600  # far beyond the bounded stale window
+        too_old = await endpoints.authorize_get(_get(_params(client_id), _jwt_header(_jwt())))
+    assert stale_ok.status_code == 200
+    assert too_old.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("allowed", "presented"),
+    [
+        ("strasse@example.com", "straße@example.com"),
+        ("kate@example.com", "Kate@example.com"),  # KELVIN SIGN folds to 'k'
+        ("sam@example.com", "ſam@example.com"),  # LONG S folds to 's'
+        ("fiona@example.com", "ﬁona@example.com"),  # 'fi' ligature
+    ],
+)
+async def test_unicode_lookalike_emails_never_match_the_allowlist(
+    store, jwks_route, allowed: str, presented: str
+) -> None:
+    endpoints = _endpoints(store, _gate(allowed_emails=[allowed]))
+    client_id = await _client_id(endpoints)
+    token = _jwt(_claims(email=presented))
+    assert (
+        await endpoints.authorize_get(_get(_params(client_id), _jwt_header(token)))
+    ).status_code == 403

@@ -63,9 +63,10 @@ class ConsentAccessGateConfig(BaseModel):
     Cloudflare Access application covering ``/oauth/authorize``, setting this makes
     the broker itself verify the ``Cf-Access-Jwt-Assertion`` header Cloudflare adds
     for authenticated visitors (RS256 against the team's published keys; audience,
-    issuer, expiry, ``type == "app"``, an email, optional email allowlist). If the
-    edge Access app is ever deleted, loosened or bypassed, consent then fails closed
-    instead of opening up.
+    issuer, expiry, ``type == "app"``, and an email in ``allowed_emails``). If the
+    edge Access app is ever deleted, loosened (e.g. policy widened to Everyone) or
+    bypassed, consent then fails closed instead of opening up. That is why the
+    email allowlist is required, not optional.
     """
 
     team_domain: str = Field(
@@ -78,8 +79,10 @@ class ConsentAccessGateConfig(BaseModel):
         description="The Access application's AUD tag (Access app overview page)",
     )
     allowed_emails: list[str] = Field(
-        default_factory=list,
-        description="If non-empty, the JWT's email must be one of these (case-insensitive)",
+        ...,
+        min_length=1,
+        description="The JWT's email must be one of these (ASCII, case-insensitive). Required: "
+        "it is what keeps consent closed if the Access policy is ever loosened.",
     )
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -93,6 +96,23 @@ class ConsentAccessGateConfig(BaseModel):
                 "(no scheme, path or port)"
             )
         return value
+
+    @field_validator("allowed_emails")
+    @classmethod
+    def _plain_ascii_emails(cls, emails: list[str]) -> list[str]:
+        # Exact ASCII matching only: Unicode case folding would let e.g. "straße" match
+        # "strasse", so non-ASCII entries are refused rather than normalized.
+        for email in emails:
+            if (
+                not email.isascii()
+                or email.count("@") != 1
+                or email != email.strip()
+                or not email.strip("@")
+            ):
+                raise ValueError(
+                    f"allowed_emails entry {email!r} must be a plain ASCII email address"
+                )
+        return [email.lower() for email in emails]
 
 
 class OAuthInboundConfig(BaseModel):
