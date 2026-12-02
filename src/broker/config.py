@@ -51,6 +51,70 @@ class BrokerAppConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+# <team>.cloudflareaccess.com — no scheme, path or port; the JWKS URL and the expected
+# `iss` claim are both derived from it.
+_TEAM_DOMAIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com")
+
+
+class ConsentAccessGateConfig(BaseModel):
+    """Fail-closed identity gate on ``/oauth/authorize`` via Cloudflare Access.
+
+    The consent page has no login of its own. When the broker sits behind a
+    Cloudflare Access application covering ``/oauth/authorize``, setting this makes
+    the broker itself verify the ``Cf-Access-Jwt-Assertion`` header Cloudflare adds
+    for authenticated visitors (RS256 against the team's published keys; audience,
+    issuer, expiry, ``type == "app"``, and an email in ``allowed_emails``). If the
+    edge Access app is ever deleted, loosened (e.g. policy widened to Everyone) or
+    bypassed, consent then fails closed instead of opening up. That is why the
+    email allowlist is required, not optional.
+    """
+
+    team_domain: str = Field(
+        ...,
+        description="Cloudflare Zero Trust team domain, e.g. myteam.cloudflareaccess.com",
+    )
+    audience: str = Field(
+        ...,
+        min_length=16,
+        description="The Access application's AUD tag (Access app overview page)",
+    )
+    allowed_emails: list[str] = Field(
+        ...,
+        min_length=1,
+        description="The JWT's email must be one of these (ASCII, case-insensitive). Required: "
+        "it is what keeps consent closed if the Access policy is ever loosened.",
+    )
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    @field_validator("team_domain")
+    @classmethod
+    def _team_domain_shape(cls, value: str) -> str:
+        if not _TEAM_DOMAIN_RE.fullmatch(value):
+            raise ValueError(
+                "consent_access_gate.team_domain must look like <team>.cloudflareaccess.com "
+                "(no scheme, path or port)"
+            )
+        return value
+
+    @field_validator("allowed_emails")
+    @classmethod
+    def _plain_ascii_emails(cls, emails: list[str]) -> list[str]:
+        # Exact ASCII matching only: Unicode case folding would let e.g. "straße" match
+        # "strasse", so non-ASCII entries are refused rather than normalized.
+        for email in emails:
+            if (
+                not email.isascii()
+                or email.count("@") != 1
+                or email != email.strip()
+                or not email.strip("@")
+            ):
+                raise ValueError(
+                    f"allowed_emails entry {email!r} must be a plain ASCII email address"
+                )
+        return [email.lower() for email in emails]
+
+
 class OAuthInboundConfig(BaseModel):
     """Inbound OAuth 2.1 AS settings for claude.ai-style remote MCP clients.
 
@@ -89,6 +153,12 @@ class OAuthInboundConfig(BaseModel):
         "DCR rejects unknown URIs and /authorize byte-matches against the client's "
         "registered subset of this list. Defaults cover claude.ai web; add entries "
         "to support other remote MCP clients (Cursor, Windsurf, custom).",
+    )
+
+    consent_access_gate: ConsentAccessGateConfig | None = Field(
+        default=None,
+        description="Require a valid Cloudflare Access JWT on /oauth/authorize (fail closed). "
+        "Unset = no origin-side identity check (the edge must provide one).",
     )
 
     model_config = ConfigDict(frozen=True, extra="forbid")
