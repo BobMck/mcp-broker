@@ -39,6 +39,7 @@ class MonzoService:
         self.background: asyncio.Task[None] | None = None
         self._sync = HistorySync(self.session, self.store)
         self._sync_lock = asyncio.Lock()
+        self._history_changed = False
 
     # --- login ---
 
@@ -110,6 +111,10 @@ class MonzoService:
     async def balance(self, account_id: str) -> dict[str, Any]:
         return await self.session.get("/balance", {"account_id": account_id})
 
+    def history_changed(self) -> None:
+        """After a move: sync on the next read, however recent the last sync was."""
+        self._history_changed = True
+
     async def refresh_history(self, account: dict[str, Any]) -> str | None:
         """Sync new transactions. Returns a warning when the history has a hole in it."""
         if self.stage == "approval":
@@ -120,7 +125,8 @@ class MonzoService:
             raise MonzoError("Monzo does not provide transactions for this type of account")
         account_id = account["id"]
         async with self._sync_lock:
-            if self.store.needs_sync(account_id):
+            if self._history_changed or self.store.needs_sync(account_id):
+                self._history_changed = False  # first, so a move during the sync sets it again
                 await self._sync.sync(account_id, account["created"], full=False)
         gap = self.store.gap_from(account_id)
         if gap is None:
