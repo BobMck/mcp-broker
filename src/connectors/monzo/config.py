@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -67,9 +68,30 @@ class BudgetLine(_Strict):
         return self
 
 
+# Also keeps anything that isn't a pot ID out of request URLs.
+PotId = Annotated[str, Field(pattern=r"^pot_[A-Za-z0-9_]+$")]
+
+
+class MoveRules(_Strict):
+    """What the money tools may do. Every field is required, so none can be forgotten."""
+
+    max_transfer_pence: int = Field(..., gt=0)
+    max_daily_pence: int = Field(..., gt=0, description="Both directions added up, UK day")
+    allowed_pots: tuple[PotId, ...]
+    never_withdraw: tuple[PotId, ...]
+
+    @model_validator(mode="after")
+    def _never_withdraw_is_spelled_right(self) -> MoveRules:
+        # A mistyped ID would protect nothing and leave the real pot open to withdrawals.
+        if not set(self.never_withdraw) <= set(self.allowed_pots):
+            raise ValueError("never_withdraw has a pot that is not in allowed_pots")
+        return self
+
+
 class MonzoConfig(_Strict):
     salary: SalaryRule
     budget: tuple[BudgetLine, ...]
+    moves: MoveRules | None = Field(default=None, description="Unset: no money can be moved")
     current_account_id: str | None = Field(
         default=None, description="Only needed when there is more than one personal account"
     )

@@ -20,6 +20,7 @@ from connectors.monzo import config as cfg
 from connectors.monzo.service import MonzoService
 
 CALLBACK = "https://broker.example.com/monzo/callback"
+MONEY_TOOLS = {"move_to_pot", "move_from_pot"}
 READ_TOOLS = {
     "list_accounts",
     "get_balance",
@@ -161,13 +162,13 @@ async def test_exactly_the_agreed_tools_exist(connector) -> None:
         method="tools/list", params={}, request_id=1, access_token=""
     )
     tools = reply["result"]["tools"]
-    assert {t["name"] for t in tools} == READ_TOOLS
+    assert {t["name"] for t in tools} == READ_TOOLS | MONEY_TOOLS
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
     assert connector.meta.auth_mode == "none"
     assert connector.meta.is_native
 
 
-async def test_tools_only_ever_read_from_monzo(call, monzo) -> None:
+async def test_read_tools_only_ever_read_from_monzo(call, monzo) -> None:
     monzo.requests.clear()
     for tool in READ_TOOLS - {"spending_summary"}:
         assert "ERROR" not in str(await call(tool))

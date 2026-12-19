@@ -4,8 +4,12 @@ Native connector (`auth_mode="none"`) for **your own** Monzo account. Monzo's de
 is not for public apps: you may only connect your own account, or a few people you
 explicitly allow. This connector allows exactly one Monzo user, the first to log in.
 
-**Read-only tools:** `list_accounts`, `get_balance`, `list_pots`, `list_transactions`,
+**Read tools:** `list_accounts`, `get_balance`, `list_pots`, `list_transactions`,
 `spending_summary`, `budget_status`.
+
+**Money tools:** `move_to_pot` and `move_from_pot`, between your current account and your own
+pots only. Nothing here can pay anyone else. They are off until you add `moves` to
+`monzo.yaml` (step 4), and they act straight away, with no confirmation step.
 
 ## How it handles credentials
 
@@ -15,6 +19,7 @@ explicitly allow. This connector allows exactly one Monzo user, the first to log
 | Refresh token | Secret Manager: `monzo-refresh-token`. Each refresh adds a version, then destroys the older ones |
 | Access token | Memory only. A restart fetches a new one with the refresh token |
 | Transactions | `data/monzo/monzo.db` (SQLite, mode 600) |
+| Every move, refusal and failure | `data/monzo/audit.jsonl` (mode 600, only ever appended to) |
 
 With a destroy delay set on `monzo-refresh-token` (below), "destroy" disables a version at
 once and deletes it when the delay ends. Google bills disabled versions, so don't leave
@@ -87,7 +92,30 @@ budget:
     main_account: true                     # held in the main account, not a pot
 ```
 
-A mistake in this file breaks only `budget_status`. The error names the field.
+To turn on the money tools, add:
+
+```yaml
+moves:
+  max_transfer_pence: 10000
+  max_daily_pence: 20000                   # in and out added together, per UK day
+  allowed_pots: [pot_..., pot_...]         # every pot the tools may touch
+  never_withdraw: [pot_...]                # deposit-only; must also be in allowed_pots
+```
+
+The file is read on every call. With a Docker mount of this single file, recreate the
+container after replacing it: the mount keeps showing the old one. A mistake in the file
+stops `budget_status` and the money tools, and the error names the field.
+
+### How moves stay safe
+
+- **Limits:** today's total is read back from the audit log, so a restart doesn't reset it.
+- **No audit log, no move:** if the log can't be read or written, the move is refused. To stop
+  the broker editing its own log, make it append-only on the host:
+  `sudo chattr +a data/monzo/audit.jsonl`.
+- **Lost replies:** if Monzo doesn't answer, the tool says the money may or may not have moved.
+  Check the balances first. If it hasn't moved, ask for the same move again. Within 24 hours
+  of the last try that reuses the same `dedupe_id`, which Monzo's docs say is carried out
+  once. They don't say how long Monzo remembers it.
 
 ## 5. Enable and log in
 
@@ -101,7 +129,7 @@ A mistake in this file breaks only `budget_status`. The error names the field.
 ## What the Monzo API can't do
 
 - Create, rename, edit or delete pots, or move money between two pots directly.
-- Withdraw from a pot with added security.
+- Withdraw from a pot with added security. That only works in the app.
 - Return transactions older than 90 days, except in the 5 minutes after a login.
 - Savings pots, pot goals and the locked flag are undocumented. `list_pots` shows
   `not provided` when Monzo leaves a field out.

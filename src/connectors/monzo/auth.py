@@ -7,7 +7,8 @@ Monzo login, tokens and the only code path that talks to the Monzo API.
   saved as a new secret version BEFORE older versions are retired. "Retired" means
   Secret Manager's destroy call: with a destroy delay set on the secret (see SETUP.md)
   the version is disabled at once and destroyed when the delay ends.
-- Requests are limited to a fixed list of endpoints.
+- Requests are limited to a fixed list: four reads, and moving money between the owner's
+  current account and a pot. There is no generic request method to misuse.
 
 No token, code, secret or response body ever reaches a log line or error message.
 """
@@ -25,9 +26,10 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 
 from connectors.monzo import config
-from connectors.monzo.config import LoginNeededError, MonzoError
+from connectors.monzo.config import LoginNeededError, MonzoError, PotId
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,7 @@ _UNAUTHORIZED = 401
 _FORBIDDEN = 403
 _NOT_FOUND = 404
 _TOO_MANY = 429
+_SERVER_ERROR = 500
 
 _LOGIN_NEEDED = "Monzo needs you to log in again: open /monzo/login on the broker in your browser"
 
@@ -75,6 +78,27 @@ class HistoryLockedError(MonzoError):
         super().__init__(
             "Monzo only returns transactions older than 90 days in the first 5 minutes after login"
         )
+
+
+class UnreachableError(MonzoError):
+    def __init__(self) -> None:
+        super().__init__("Could not reach Monzo. Please try again")
+
+
+class UnclearMoveError(MonzoError):
+    """Monzo may or may not have moved the money."""
+
+
+class PotMove(BaseModel):
+    """One transfer between the owner's current account and one of its pots."""
+
+    pot_id: PotId
+    account_id: str
+    amount_pence: int = Field(..., gt=0)
+    dedupe_id: str = Field(..., min_length=32)
+    into_pot: bool
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
 
 # === SECRET MANAGER ===
@@ -202,13 +226,45 @@ class MonzoSession:
         """GET one of the allowed endpoints, refreshing the token when needed."""
         if path not in _ALLOWED_GETS:
             raise MonzoError("That is not an allowed Monzo endpoint")
+        return _checked(await self._call("GET", path, params=params))
+
+    async def move(self, move: PotMove) -> dict[str, Any]:
+        """Move money and return the pot as it is afterwards.
+
+        Raises ``UnclearMoveError`` when Monzo may have acted on the request. Any other
+        error means it did not.
+        """
+        if move.into_pot:
+            action, account_field = "deposit", "source_account_id"
+        else:
+            action, account_field = "withdraw", "destination_account_id"
+        form = {
+            account_field: move.account_id,
+            "amount": str(move.amount_pence),
+            "dedupe_id": move.dedupe_id,
+        }
+        try:
+            reply = await self._call("PUT", f"/pots/{move.pot_id}/{action}", data=form)
+        except UnreachableError:
+            raise UnclearMoveError("Monzo did not answer") from None
+        if reply.status_code >= _SERVER_ERROR:
+            raise UnclearMoveError("Monzo had a problem")
+        if reply.status_code != _OK:
+            return _checked(reply)  # always raises
+        try:
+            return _json(reply)
+        except MonzoError:
+            raise UnclearMoveError("Monzo's answer could not be read") from None
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        """Send one request with a valid access token. Callers fix the method and path."""
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as http:
             token = await self._token(http)
-            reply = await _send(http, "GET", path, token, params=params)
+            reply = await _send(http, method, path, token, **kwargs)
             if reply.status_code == _UNAUTHORIZED:  # ended early, e.g. by another login
                 token = await self._token(http, rejected=token)
-                reply = await _send(http, "GET", path, token, params=params)
-        return _checked(reply)
+                reply = await _send(http, method, path, token, **kwargs)
+        return reply
 
     async def _token(self, http: httpx.AsyncClient, rejected: str = "") -> str:
         async with self._lock:
@@ -282,7 +338,7 @@ async def _send(
     try:
         return await http.request(method, f"{_API}{path}", headers=headers, **kwargs)
     except httpx.HTTPError:
-        raise MonzoError("Could not reach Monzo. Please try again") from None
+        raise UnreachableError from None
 
 
 def _checked(reply: httpx.Response) -> dict[str, Any]:
