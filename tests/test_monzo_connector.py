@@ -201,6 +201,29 @@ async def test_login_waits_for_app_approval_then_downloads(
     assert len(service.store.query("SELECT id FROM tx")) == len(_history())
 
 
+async def test_any_403_before_approval_means_keep_waiting(
+    service, monzo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Monzo doesn't document the error code it sends until the owner approves."""
+    url = await service.start_login(CALLBACK)
+    real = service.session.finish_login
+
+    async def then_forbidden(*args: Any, **kwargs: Any) -> str:
+        user = await real(*args, **kwargs)
+        monzo.fail_next = [httpx.Response(403, json={"code": "forbidden.something_else"})] * 2
+        return user
+
+    async def no_wait(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(service.session, "finish_login", then_forbidden)
+    monkeypatch.setattr("connectors.monzo.service.sleep", no_wait)
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    await service.complete_login(monzo.code, state, CALLBACK)
+    await service.background
+    assert service.stage == "ready"
+
+
 async def test_login_gives_up_waiting_after_ten_minutes(
     service, monzo, clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
