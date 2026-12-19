@@ -1,11 +1,16 @@
-"""iCloud Mail native connector — read-only IMAP, Secret Manager creds, validation, no leaks."""
+"""iCloud Mail native connector — read tools + draft-only write, creds, validation, no leaks."""
 
 from __future__ import annotations
 
+import ast
 import base64
+import email
+import email.policy
 import imaplib
 import json
+import re
 import ssl
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -53,6 +58,20 @@ RAW_HTML = (
 
 READ_ONLY_COMMANDS = {"CONNECT", "LOGIN", "LIST", "EXAMINE", "UID", "LOGOUT"}
 
+# What iCloud really returns (observed 2026-12-19): Drafts carries no \\Drafts flag.
+ICLOUD_FOLDERS = [
+    b'() "/" "Archive"',
+    b'(\\Noinferiors) "/" "INBOX"',
+    b'(\\Trash) "/" "Deleted Messages"',
+    b'(\\Sent) "/" "Sent Messages"',
+    b'() "/" "Drafts"',
+]
+APPENDED = ("OK", [b"[APPENDUID 1700000000 4242] APPEND completed"])
+# Long enough that Python's stock header folding would mangle it (typical of Outlook).
+OUTLOOK_ID = (
+    "<AM0PR04MB5123A1B2C3D4E5F60718293A4B5C6D7E8F9@AM0PR04MB5123.eurprd04.prod.outlook.com>"
+)
+
 
 # === FAKE IMAP SERVER (records every command) ===
 
@@ -64,6 +83,7 @@ class FakeIMAP:
     connect_error: BaseException | None = None
     login_error: BaseException | None = None
     search_error: BaseException | None = None
+    append_result: tuple[str, list[bytes]] | BaseException = APPENDED
 
     def __init__(self, host: str, port: int, *, ssl_context: Any = None, timeout: Any = None):
         FakeIMAP.commands.append(
@@ -120,6 +140,14 @@ class FakeIMAP:
             out += [(prefix.encode(), payload), b")"]
         return out or [None]
 
+    def append(
+        self, mailbox: str, flags: str, date_time: Any, message: bytes
+    ) -> tuple[str, list[bytes]]:
+        FakeIMAP.commands.append(("APPEND", mailbox, flags, message))
+        if isinstance(FakeIMAP.append_result, BaseException):
+            raise FakeIMAP.append_result
+        return FakeIMAP.append_result
+
     def logout(self) -> tuple[str, list[bytes]]:
         FakeIMAP.commands.append(("LOGOUT",))
         return "BYE", [b"logging out"]
@@ -172,6 +200,7 @@ def _reset(monkeypatch: pytest.MonkeyPatch):
         (b'(\\HasNoChildren) "/" {7}', b"Archive"),
     ]
     FakeIMAP.connect_error = FakeIMAP.login_error = FakeIMAP.search_error = None
+    FakeIMAP.append_result = APPENDED
     FakeAsyncClient.calls = []
     FakeAsyncClient.status = {}
     monkeypatch.setattr(ic_adapter.imaplib, "IMAP4_SSL", FakeIMAP)
@@ -189,6 +218,13 @@ def connector():
         instance = ConnectorRegistry.get("icloud_mail")
     assert instance is not None
     return instance
+
+
+DRAFT: dict[str, Any] = {
+    "to": ["carol@example.com"],
+    "subject": "Lunch on Friday",
+    "body": "Hi Carol,\n\nFriday works.\n",
+}
 
 
 def _payload(content: list[dict[str, Any]]) -> Any:
@@ -213,12 +249,13 @@ def test_registers_as_native_no_oauth(connector) -> None:
     assert connector.meta.is_native
 
 
-async def test_exactly_the_read_tools_are_registered(connector) -> None:
+async def test_exactly_the_specified_tools_are_registered(connector) -> None:
     result = await connector.handle_mcp_request(
         method="tools/list", params={}, request_id=1, access_token=""
     )
     tools = result["result"]["tools"]
     assert sorted(t["name"] for t in tools) == [
+        "create_draft",
         "get_message",
         "list_folders",
         "list_messages",
@@ -228,9 +265,19 @@ async def test_exactly_the_read_tools_are_registered(connector) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["send_message", "delete_message", "move_message", "mark_read", "create_draft"]
+    "name",
+    [
+        "send_message",
+        "send_draft",
+        "reply",
+        "forward",
+        "delete_message",
+        "move_message",
+        "mark_read",
+        "update_draft",
+    ],
 )
-async def test_write_tools_do_not_exist(connector, name: str) -> None:
+async def test_send_and_mutating_tools_do_not_exist(connector, name: str) -> None:
     result = await _call(connector, name, {})
     assert result["error"]["message"] == f"Unknown tool: {name}"
     assert FakeIMAP.commands == []
@@ -338,7 +385,7 @@ async def test_unknown_mailbox_is_a_readable_error(connector) -> None:
         await connector.list_messages(access_token="", mailbox="Nope")
 
 
-async def test_every_session_is_read_only(connector) -> None:
+async def test_read_tools_only_issue_read_only_commands(connector) -> None:
     await connector.list_folders(access_token="")
     await connector.list_messages(access_token="", unread_only=True)
     await connector.search_messages(access_token="", body="hello")
@@ -350,6 +397,306 @@ async def test_every_session_is_read_only(connector) -> None:
             assert "BODY[" not in command[3]
         if command[0] == "UID":
             assert command[1] in {"SEARCH", "FETCH"}
+
+
+# === CREATE DRAFT ===
+
+
+async def _draft(connector, **overrides: Any) -> tuple[dict[str, Any], bytes]:
+    """Create a draft against iCloud's real folder list; return (tool result, saved bytes)."""
+    FakeIMAP.folders = ICLOUD_FOLDERS
+    result = _payload(await connector.create_draft(access_token="", **(DRAFT | overrides)))
+    appends = [c for c in FakeIMAP.commands if c[0] == "APPEND"]
+    assert len(appends) == 1
+    return result, appends[0][3]
+
+
+def _parsed(raw: bytes) -> Any:
+    return email.message_from_bytes(raw, policy=email.policy.default)
+
+
+def _original(uid: int, *headers: str) -> None:
+    """Put a message in the fake mailbox to reply to."""
+    FakeIMAP.messages[uid] = ("", "\r\n".join([*headers, "", "ORIGINAL_BODY"]).encode())
+
+
+async def test_create_draft_saves_a_complete_message_and_returns_its_uid(connector) -> None:
+    result, raw = await _draft(
+        connector,
+        to=["carol@example.com", "dan@example.com"],
+        cc=["erin@example.com"],
+        bcc=["frank@example.com"],
+        subject="Grüße – Friday",
+        body="Hällo Carol,\n\n\tsee you Friday 🎉\n",
+    )
+    assert result == {
+        "folder": "Drafts",
+        "uid": 4242,
+        "summary": 'Draft saved to Drafts (not sent): "Grüße – Friday" '
+        "to carol@example.com, dan@example.com",
+    }
+    msg = _parsed(raw)
+    assert msg["From"] == USER
+    assert msg["To"] == "carol@example.com, dan@example.com"
+    assert msg["Cc"] == "erin@example.com"
+    assert msg["Bcc"] == "frank@example.com"  # kept, so Mail shows it when reviewing
+    assert msg["Subject"] == "Grüße – Friday"
+    assert msg["Date"].datetime.tzinfo is not None
+    assert re.fullmatch(r"<[^<>@\s]+@icloud\.com>", msg["Message-ID"])  # not the container's name
+    assert msg.get_content_type() == "text/plain"
+    assert msg.get_content_charset() == "utf-8"
+    assert msg.get_content() == "Hällo Carol,\r\n\r\n\tsee you Friday 🎉\r\n"
+    assert msg["In-Reply-To"] is None
+    assert msg["References"] is None
+    assert not msg.defects
+
+
+async def test_create_draft_only_lists_folders_and_appends_once_to_drafts(connector) -> None:
+    await _draft(connector)
+    assert [c[0] for c in FakeIMAP.commands] == ["CONNECT", "LOGIN", "LIST", "APPEND", "LOGOUT"]
+    append = next(c for c in FakeIMAP.commands if c[0] == "APPEND")
+    assert append[1:3] == ('"Drafts"', "(\\Draft \\Seen)")
+
+
+async def test_reply_reads_headers_only_then_appends(connector) -> None:
+    await _draft(connector, in_reply_to={"mailbox": "INBOX", "uid": 2})
+    assert [c[0] for c in FakeIMAP.commands] == [
+        "CONNECT", "LOGIN", "EXAMINE", "UID", "LIST", "APPEND", "LOGOUT",
+    ]  # fmt: skip
+    fetch = next(c for c in FakeIMAP.commands if c[0] == "UID")
+    assert fetch[1:3] == ("FETCH", "2")
+    assert "BODY.PEEK[HEADER.FIELDS" in fetch[3]  # never the body, never marks it read
+
+
+async def test_drafts_folder_prefers_the_special_use_flag(connector) -> None:
+    FakeIMAP.folders = [b'() "/" "Drafts"', b'(\\HasNoChildren \\Drafts) "/" "Entw&APw-rfe"']
+    result = _payload(await connector.create_draft(access_token="", **DRAFT))
+    assert result["folder"] == "Entw&APw-rfe"
+    assert any(c[:2] == ("APPEND", '"Entw&APw-rfe"') for c in FakeIMAP.commands)
+
+
+async def test_missing_drafts_folder_is_an_error_not_a_new_folder(connector) -> None:
+    with pytest.raises(ValueError, match="No Drafts folder"):
+        await connector.create_draft(access_token="", **DRAFT)  # default fixture has none
+    assert not any(c[0] == "APPEND" for c in FakeIMAP.commands)
+
+
+async def test_reply_threads_under_the_original(connector) -> None:
+    _original(
+        7,
+        "Subject: Project plan",
+        f"Message-ID: {OUTLOOK_ID}",
+        "References: <root@example.com>",
+        " <second@example.com>",
+        "In-Reply-To: <second@example.com>",
+    )
+    result, raw = await _draft(
+        connector, subject="ignored for replies", in_reply_to={"mailbox": "INBOX", "uid": 7}
+    )
+    msg = _parsed(raw)
+    assert msg["Subject"] == "Re: Project plan"
+    assert '"Re: Project plan"' in result["summary"]
+    assert msg["In-Reply-To"] == OUTLOOK_ID
+    assert msg["References"] == f"<root@example.com> <second@example.com> {OUTLOOK_ID}"
+
+
+async def test_long_message_ids_survive_byte_for_byte(connector) -> None:
+    # Python's stock folding turns a long id into =?utf-8?q?=3CAM0PR...?=, which breaks threading.
+    ancestors = [OUTLOOK_ID.replace("AM0", f"A{n:02d}") for n in range(30)]
+    _original(
+        7, "Subject: Hi", f"Message-ID: {OUTLOOK_ID}", "References: " + "\r\n ".join(ancestors)
+    )
+    _, raw = await _draft(connector, in_reply_to={"mailbox": "INBOX", "uid": 7})
+    head = raw.split(b"\r\n\r\n", 1)[0]
+    assert b"\r\nIn-Reply-To: " + OUTLOOK_ID.encode() + b"\r\n" in head
+    assert b"=?utf-8?" not in head
+    assert re.findall(rb"<[^<>]+>", head.split(b"\r\nReferences: ", 1)[1])[:31] == [
+        i.encode() for i in [*ancestors, OUTLOOK_ID]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("Subject: Plan", "Re: Plan"),
+        ("Subject: Re: Plan", "Re: Plan"),
+        ("Subject: RE: Plan", "RE: Plan"),
+        ("Subject: Research", "Re: Research"),
+        ("Subject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=", "Re: Grüße"),
+        ("Subject: =?utf-8?q?a=0D=0ABcc=3A_evil=40example=2Ecom?=", "Re: a Bcc: evil@example.com"),
+        ("X-No-Subject: 1", "Re:"),
+    ],
+)
+async def test_reply_subject(connector, header: str, expected: str) -> None:
+    _original(7, header, "Message-ID: <m7@example.com>")
+    _, raw = await _draft(connector, in_reply_to={"mailbox": "INBOX", "uid": 7})
+    msg = _parsed(raw)
+    assert msg["Subject"] == expected
+    assert msg["Bcc"] is None  # a hostile original cannot add a recipient
+
+
+async def test_reply_without_references_falls_back_to_in_reply_to(connector) -> None:
+    _original(7, "Subject: x", "Message-ID: <m7@example.com>", "In-Reply-To: <m6@example.com>")
+    _, raw = await _draft(connector, in_reply_to={"mailbox": "INBOX", "uid": 7})
+    assert _parsed(raw)["References"] == "<m6@example.com> <m7@example.com>"
+
+
+@pytest.mark.parametrize(
+    ("uid", "message"), [(99, "No message with UID 99"), (8, "has no Message-ID")]
+)
+async def test_unthreadable_reply_is_an_error_and_saves_nothing(
+    connector, uid: int, message: str
+) -> None:
+    _original(8, "Subject: no id here")
+    FakeIMAP.folders = ICLOUD_FOLDERS
+    with pytest.raises(ValueError, match=message):
+        await connector.create_draft(
+            access_token="", **DRAFT, in_reply_to={"mailbox": "INBOX", "uid": uid}
+        )
+    assert not any(c[0] == "APPEND" for c in FakeIMAP.commands)
+
+
+@pytest.mark.parametrize("body", ["x" * 3000, "é" * 3000, "a\nb\r\nc\rd", ".\nFrom me\n", ""])
+async def test_saved_bytes_are_valid_rfc5322(connector, body: str) -> None:
+    long_address = "a" * 60 + "@" + "b" * 60 + ".example.com"
+    _, raw = await _draft(
+        connector, body=body, to=[long_address] * 20, subject="ü" * 200 + " " + "w" * 250
+    )
+    assert b"\n" not in raw.replace(b"\r\n", b"")  # CRLF only
+    assert b"\r" not in raw.replace(b"\r\n", b"")
+    assert max(len(line) for line in raw.split(b"\r\n")) <= 998
+    assert raw.isascii()
+    msg = _parsed(raw)
+    assert [a.addr_spec for a in msg["To"].addresses] == [long_address] * 20
+    assert msg["Subject"] == "ü" * 200 + " " + "w" * 250
+    assert msg.get_content().splitlines() == (body.splitlines() or [""])
+
+
+async def test_name_only_username_still_gives_a_full_from_address(connector, monkeypatch) -> None:
+    async def name_only() -> tuple[str, str]:
+        return "bob-sentinel-user", PASS
+
+    monkeypatch.setattr(ic_adapter, "_credentials", name_only)
+    _, raw = await _draft(connector)
+    assert _parsed(raw)["From"] == USER
+
+
+async def test_missing_appenduid_returns_a_null_uid(connector) -> None:
+    FakeIMAP.append_result = ("OK", [b"APPEND completed"])
+    result, _ = await _draft(connector)
+    assert result["uid"] is None
+    assert result["folder"] == "Drafts"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "message"),
+    [
+        (("NO", [b"[OVERQUOTA] BODY_SENTINEL"]), "iCloud refused to save the draft"),
+        (TimeoutError("BODY_SENTINEL"), "may already be in Drafts"),
+        (imaplib.IMAP4.abort("BODY_SENTINEL"), "may already be in Drafts"),
+        (imaplib.IMAP4.error("BODY_SENTINEL"), "iCloud IMAP request failed"),
+    ],
+)
+async def test_failed_append_is_reported_and_never_retried(connector, outcome, message) -> None:
+    FakeIMAP.folders = ICLOUD_FOLDERS
+    FakeIMAP.append_result = outcome
+    with pytest.raises(ValueError, match=message) as excinfo:
+        await connector.create_draft(access_token="", **DRAFT)
+    assert "BODY_SENTINEL" not in str(excinfo.value)
+    assert sum(c[0] == "APPEND" for c in FakeIMAP.commands) == 1
+
+
+async def test_draft_content_never_reaches_the_logs(connector, caplog) -> None:
+    secret = {
+        "to": ["recipient-sentinel@example.com"],
+        "subject": "SUBJECT-SENTINEL",
+        "body": "DRAFT-BODY-SENTINEL",
+    }
+    failures = []
+    with caplog.at_level("DEBUG"):
+        FakeIMAP.folders = ICLOUD_FOLDERS
+        saved = await _call(connector, "create_draft", secret)
+        assert "isError" not in saved["result"]
+        FakeIMAP.append_result = ("NO", [b"rejected: DRAFT-BODY-SENTINEL"])
+        failures.append(await _call(connector, "create_draft", secret))
+        for bad in (
+            {"to": ["recipient-sentinel"]},
+            {"subject": "SUBJECT-SENTINEL\n"},
+            {"body": "DRAFT-BODY-SENTINEL\x00"},
+        ):
+            failures.append(await _call(connector, "create_draft", secret | bad))
+    assert "Tool create_draft failed" in caplog.text  # failures are logged, so checks bite
+    assert all(f["result"]["isError"] for f in failures)
+    for leak in (USER, PASS, "recipient-sentinel", "SUBJECT-SENTINEL", "DRAFT-BODY-SENTINEL"):
+        assert leak not in caplog.text
+        assert leak not in json.dumps(failures)
+
+
+async def test_create_draft_description_says_it_never_sends(connector) -> None:
+    result = await connector.handle_mcp_request(
+        method="tools/list", params={}, request_id=1, access_token=""
+    )
+    tool = next(t for t in result["result"]["tools"] if t["name"] == "create_draft")
+    assert "ONLY saves a draft" in tool["description"]
+    assert "cannot send" in tool["description"]
+    assert tool["inputSchema"]["required"] == ["to", "body"]
+
+
+# === NO-SENDING GUARD ===
+#
+# The connector must never gain a way to send mail. Two independent checks: nothing in
+# the broker's source may mention the sending protocol or a sendmail binary (library, host
+# or policy name), and the connector may import only modules on this reviewed list, so a
+# third-party sending client or a subprocess call fails here too.
+
+SRC = Path(ic_adapter.__file__).parents[2]
+SENDING = re.compile(r"smtp|sendmail", re.IGNORECASE)
+ALLOWED_IMPORTS = {
+    "__future__", "asyncio", "base64", "broker", "collections", "contextlib", "datetime",
+    "email", "functools", "html", "httpx", "imaplib", "json", "os", "re", "ssl", "time", "typing",
+}  # fmt: skip
+
+
+def _unreviewed_imports(source: str) -> set[str]:
+    modules: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            modules.add(node.module or ".")
+    return {m for m in modules if m.split(".")[0] not in ALLOWED_IMPORTS}
+
+
+def test_no_mail_sending_code_anywhere_in_the_broker() -> None:
+    files = list(SRC.rglob("*.py"))
+    assert len(files) > 20  # the scan really covers the source tree
+    offenders = [str(f.relative_to(SRC)) for f in files if SENDING.search(f.read_text("utf-8"))]
+    assert offenders == []
+
+
+def test_connector_imports_only_reviewed_modules() -> None:
+    for file in (SRC / "connectors/icloud_mail").rglob("*.py"):
+        assert _unreviewed_imports(file.read_text("utf-8")) == set(), file.name
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import smtplib",
+        "from aiosmtplib import send",
+        'HOST = "smtp.mail.me.com"',
+        "email.policy.SMTP",
+    ],
+)
+def test_the_sending_guard_catches_offenders(source: str) -> None:
+    assert SENDING.search(source)
+
+
+@pytest.mark.parametrize(
+    "source", ["import smtplib", "import sendgrid", "import subprocess", "from . import x"]
+)
+def test_the_import_guard_catches_offenders(source: str) -> None:
+    assert _unreviewed_imports(source)
 
 
 # === VALIDATION (rejected before any IMAP or Secret Manager traffic) ===
@@ -374,6 +721,28 @@ async def test_every_session_is_read_only(connector) -> None:
         ("get_message", {"mailbox": "INBOX", "uid": True}),
         ("get_message", {"mailbox": "INBOX", "uid": 0}),
         ("get_message", {"mailbox": "INBOX", "uid": "5"}),
+        ("create_draft", DRAFT | {"to": []}),
+        ("create_draft", DRAFT | {"to": "carol@example.com"}),
+        ("create_draft", DRAFT | {"to": ["not-an-address"]}),
+        ("create_draft", DRAFT | {"to": ["carol@example.com\r\nBcc: evil@example.com"]}),
+        ("create_draft", DRAFT | {"to": ["boss@example.com <evil@example.com>"]}),
+        ("create_draft", DRAFT | {"to": ["carol@example.com, evil@example.com"]}),
+        ("create_draft", DRAFT | {"to": ["carol@example.com"] * 51}),
+        ("create_draft", DRAFT | {"cc": ["müller@example.com"]}),
+        ("create_draft", DRAFT | {"bcc": [None]}),
+        ("create_draft", DRAFT | {"subject": ""}),
+        ("create_draft", DRAFT | {"subject": "Hi\r\nBcc: evil@example.com"}),
+        ("create_draft", DRAFT | {"subject": "Hi\n"}),
+        ("create_draft", DRAFT | {"subject": "Hi\u2028there"}),
+        ("create_draft", DRAFT | {"subject": "x" * 501}),
+        ("create_draft", DRAFT | {"body": 5}),
+        ("create_draft", DRAFT | {"body": "nul\x00byte"}),
+        ("create_draft", DRAFT | {"body": "\ud800"}),
+        ("create_draft", DRAFT | {"body": "x" * 50_001}),
+        ("create_draft", DRAFT | {"in_reply_to": "INBOX/2"}),
+        ("create_draft", DRAFT | {"in_reply_to": {"mailbox": "INBOX"}}),
+        ("create_draft", DRAFT | {"in_reply_to": {"mailbox": 'INBOX" x', "uid": 2}}),
+        ("create_draft", DRAFT | {"in_reply_to": {"mailbox": "INBOX", "uid": True}}),
     ],
 )
 async def test_invalid_input_rejected_before_any_traffic(
