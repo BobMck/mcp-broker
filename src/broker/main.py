@@ -16,11 +16,12 @@ import time
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from importlib.metadata import entry_points
+from typing import Literal
 from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from broker.api.admin import AdminEndpoints
 from broker.api.oauth_server import OAuthServerEndpoints
@@ -37,6 +38,7 @@ from broker.middleware.admin_guard import AdminTunnelGuardMiddleware
 from broker.middleware.auth import BrokerAuthMiddleware
 from broker.middleware.encoded_path_guard import EncodedPathGuardMiddleware
 from broker.models.connection import AppConnection
+from broker.services import log_redaction
 from broker.services.api_key_store import BrokerKeyStore, ConnectTokenStore
 from broker.services.auth_store_interfaces import (
     ConnectTokenStoreABC,
@@ -338,6 +340,7 @@ async def lifespan(app: FastAPI):  # noqa: PLR0915 — startup sequence, all ste
         level=getattr(logging, _settings.broker.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s — %(message)s",
     )
+    log_redaction.install()
     logger.info("[Broker] Starting MCP Broker")
 
     # 3. Build client registry from YAML clients config
@@ -478,7 +481,8 @@ app.add_middleware(
     get_client_registry=_get_client_registry,
     get_connect_token_store=_get_connect_token_store,
     exempt_prefixes=("/health", "/admin"),
-    exempt_paths=(),
+    # No broker key in a browser: each handler demands a Cloudflare Access login instead.
+    exempt_paths=("/monzo/login", "/monzo/callback", "/monzo/status"),
     get_oauth_enabled=_oauth_enabled_or_default,
     get_public_url=_public_url_or_default,
     get_inbound_auth_store=_get_inbound_auth_store,
@@ -968,6 +972,35 @@ async def oauth_disconnect(connector_name: str, request: Request):
     await _get_store().delete(identity.app_key, connector_name)
     logger.info("[Broker] Disconnected: %s/%s", identity.app_key, connector_name)
     return {"status": "disconnected"}
+
+
+# =============================================================================
+# MONZO LOGIN PAGES (only when the monzo connector is enabled)
+# =============================================================================
+
+
+async def _monzo_page(page: Literal["login", "callback", "status"], request: Request) -> Response:
+    """Exempt from broker-key auth, so ``pages.handle`` checks Cloudflare Access itself."""
+    if ConnectorRegistry.get("monzo") is None:
+        raise HTTPException(status_code=404)
+    from connectors.monzo import pages  # only when enabled: connectors load on demand
+
+    return await pages.handle(page, request, _get_settings().broker)
+
+
+@app.get("/monzo/login")
+async def monzo_login(request: Request):
+    return await _monzo_page("login", request)
+
+
+@app.get("/monzo/callback")
+async def monzo_callback(request: Request):
+    return await _monzo_page("callback", request)
+
+
+@app.get("/monzo/status")
+async def monzo_status(request: Request):
+    return await _monzo_page("status", request)
 
 
 # =============================================================================
