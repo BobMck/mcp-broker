@@ -1,18 +1,22 @@
 """
 iCloud Mail MCP Connector
 
-Native connector reading the owner's iCloud mailbox over IMAP (imap.mail.me.com:993,
+Native connector for the owner's iCloud mailbox over IMAP (imap.mail.me.com:993,
 implicit TLS with certificate + hostname verification). auth_mode="none": the
 credential is an Apple app-specific password, fetched at call time from GCP Secret
 Manager with the VM service account's metadata token and held only in memory —
 never written to .env, disk, logs, tool results or error messages.
 
-Read-only by construction:
-- four read tools (list folders, list/search message headers, get one message);
-  no send, draft, flag, move or delete tools exist.
+Draft-only by construction — this connector can never send mail:
+- four read tools (list folders, list/search message headers, get one message) plus
+  create_draft, whose only write is one IMAP APPEND to the Drafts folder. The owner
+  reviews and sends drafts from their own mail app.
+- no mail-sending library or host appears anywhere in the broker, and no send, reply,
+  forward, flag, move or delete tools exist (tests/test_icloud_mail_connector.py fails
+  if that changes).
 - every mailbox is opened with EXAMINE (server-enforced read-only session) and
   every fetch uses BODY.PEEK, so reading a message never marks it as read.
-- IMAP host/port are constants, never tool parameters.
+- IMAP host/port and the drafts folder are never tool parameters.
 
 No message data is logged: every failure surfaces as a fixed, sanitized message
 raised `from None`, so neither server text nor search terms reach the dispatcher's
@@ -27,6 +31,7 @@ import contextlib
 import datetime
 import email
 import email.policy
+import email.utils
 import functools
 import imaplib
 import json
@@ -35,7 +40,8 @@ import re
 import ssl
 import time
 from collections.abc import Callable
-from email.message import Message, MIMEPart
+from email.headerregistry import BaseHeader, HeaderRegistry, UnstructuredHeader
+from email.message import EmailMessage, Message, MIMEPart
 from html.parser import HTMLParser
 from typing import Any, TypeVar
 
@@ -68,11 +74,15 @@ _LIMIT_DEFAULT = 20
 _LIMIT_MAX = 50
 _UID_MAX = 2**32 - 1
 _BODY_MAX_CHARS = 50_000
+_SUBJECT_MAX_CHARS = 500
+_RECIPIENTS_MAX = 50  # per header (To, Cc, Bcc)
 
 _HEADER_FETCH = (
     "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])"
 )
 _FULL_FETCH = "(UID FLAGS RFC822.SIZE BODY.PEEK[])"
+_REPLY_FETCH = "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO)])"
+_DRAFT_FLAGS = "(\\Draft \\Seen)"
 
 # Printable ASCII minus `"` and `\`: safe inside an IMAP quoted string with no
 # escaping, and blocks CR/LF command injection. iCloud folder names are ASCII
@@ -82,7 +92,16 @@ _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 _PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _UID_RE = re.compile(rb"\bUID (\d+)")
 _SIZE_RE = re.compile(rb"RFC822\.SIZE (\d+)")
+_APPENDUID_RE = re.compile(rb"\[APPENDUID \d+ (\d+)\]")
 _LIST_RE = re.compile(rb'\((?P<flags>[^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (?P<name>.+)')
+
+# Bare ASCII address only: a display name could hide the real recipient on review.
+_ADDRESS_RE = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+"
+)
+_MESSAGE_ID_RE = re.compile(r"<[\x21-\x3b\x3d\x3f-\x7e]{1,900}>")
+# Control characters other than tab/CR/LF, and lone surrogates (not encodable as UTF-8).
+_UNSAFE_TEXT_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -163,6 +182,44 @@ def _search_terms(criteria: dict[str, Any]) -> list[str]:
     if criteria.get("unread") is not None:
         terms.append("UNSEEN" if _validate_bool(criteria["unread"], "unread") else "SEEN")
     return terms or ["ALL"]
+
+
+def _validate_addresses(value: Any, label: str) -> list[str]:
+    valid = isinstance(value, list) and len(value) <= _RECIPIENTS_MAX
+    if not valid or not all(isinstance(a, str) and _ADDRESS_RE.fullmatch(a) for a in value):
+        raise MailToolError(
+            f"Invalid {label}: use a list of up to {_RECIPIENTS_MAX} plain email addresses, "
+            "without display names"
+        )
+    return value
+
+
+def _validate_subject(subject: Any) -> str:
+    if (
+        not isinstance(subject, str)
+        or not subject.strip()
+        or len(subject) > _SUBJECT_MAX_CHARS
+        or subject.splitlines() != [subject]
+        or _UNSAFE_TEXT_RE.search(subject)
+    ):
+        raise MailToolError(
+            f"Invalid subject (expected one line of 1-{_SUBJECT_MAX_CHARS} characters)"
+        )
+    return subject
+
+
+def _validate_body(body: Any) -> str:
+    if not isinstance(body, str) or len(body) > _BODY_MAX_CHARS or _UNSAFE_TEXT_RE.search(body):
+        raise MailToolError(
+            f"Invalid body (expected plain text up to {_BODY_MAX_CHARS} characters)"
+        )
+    return body
+
+
+def _validate_reply_target(value: Any) -> tuple[str, int]:
+    if not isinstance(value, dict) or set(value) != {"mailbox", "uid"}:
+        raise MailToolError("Invalid in_reply_to (expected an object with mailbox and uid)")
+    return _safe_string(value["mailbox"], "in_reply_to mailbox"), _validate_uid(value["uid"])
 
 
 # === CREDENTIALS (metadata token -> Secret Manager, memory only) ===
@@ -264,7 +321,7 @@ async def _with_imap(work: Callable[[imaplib.IMAP4_SSL], T]) -> T:
     except OSError:
         raise MailToolError("Could not connect to iCloud IMAP") from None
     except Exception:  # noqa: BLE001 -- any other failure may carry message data; replace it
-        raise MailToolError("iCloud mail tool failed while reading the mailbox") from None
+        raise MailToolError("iCloud mail tool failed while using the mailbox") from None
 
 
 # === PARSING ===
@@ -391,6 +448,71 @@ def _folder(item: Any) -> dict[str, Any] | None:
     }
 
 
+# === DRAFTS ===
+
+
+class _MessageIdsHeader(UnstructuredHeader, BaseHeader):
+    """In-Reply-To / References, folded one Message-ID per line.
+
+    The stock folding RFC 2047-encodes any Message-ID longer than a line (typical of
+    Outlook), which corrupts the id and breaks threading.
+    """
+
+    def fold(self, *, policy: email.policy.Policy) -> str:
+        return f"{self.name}: " + f"{policy.linesep} ".join(self.split()) + policy.linesep
+
+
+_DRAFT_HEADERS = HeaderRegistry()
+_DRAFT_HEADERS.map_to_type("in-reply-to", _MessageIdsHeader)
+_DRAFT_HEADERS.map_to_type("references", _MessageIdsHeader)
+_DRAFT_POLICY = email.policy.default.clone(
+    linesep="\r\n", cte_type="7bit", header_factory=_DRAFT_HEADERS
+)
+
+
+def _new_draft(username: str, recipients: dict[str, list[str]], body: str) -> EmailMessage:
+    # SETUP.md allows storing just the name part of the address as the IMAP username.
+    sender = username if "@" in username else f"{username}@icloud.com"
+    draft = EmailMessage(policy=_DRAFT_POLICY)
+    draft["From"] = sender
+    for header, addresses in recipients.items():
+        if addresses:
+            draft[header] = ", ".join(addresses)
+    draft["Date"] = datetime.datetime.now(datetime.UTC)
+    # Explicit domain: the default would put the container's hostname in the id.
+    draft["Message-ID"] = email.utils.make_msgid(domain=sender.rpartition("@")[2])
+    draft.set_content(body, charset="utf-8")
+    return draft
+
+
+def _reply_subject(original: str) -> str:
+    # split() also removes any line break a hostile encoded subject decodes to.
+    subject = " ".join(_UNSAFE_TEXT_RE.sub(" ", original).split())
+    return subject if subject.lower().startswith("re:") else f"Re: {subject}".rstrip()
+
+
+def _thread_reply(conn: imaplib.IMAP4_SSL, draft: EmailMessage, mailbox: str, uid: int) -> None:
+    """Set Subject, In-Reply-To and References from the message being replied to."""
+    _examine(conn, mailbox)
+    _, data = conn.uid("FETCH", str(uid), _REPLY_FETCH)
+    fetched = _fetched(data or [])
+    if not fetched:
+        raise MailToolError(f"No message with UID {uid} in that mailbox")
+    original = email.message_from_bytes(fetched[0][1], policy=email.policy.default)
+    message_ids = _MESSAGE_ID_RE.findall(_header(original, "Message-ID"))
+    if not message_ids:
+        raise MailToolError(
+            "The original has no Message-ID, so a reply can't be threaded. Call again "
+            "without in_reply_to to save a standalone draft"
+        )
+    ancestors = _MESSAGE_ID_RE.findall(
+        _header(original, "References") or _header(original, "In-Reply-To")
+    )
+    draft["Subject"] = _reply_subject(_header(original, "Subject"))
+    draft["In-Reply-To"] = message_ids[0]
+    draft["References"] = " ".join([*ancestors, message_ids[0]])
+
+
 # === IMAP OPERATIONS (blocking; run inside _session) ===
 
 
@@ -420,6 +542,40 @@ def _get_message(conn: imaplib.IMAP4_SSL, mailbox: str, uid: int) -> dict[str, A
         raise MailToolError(f"No message with UID {uid} in that mailbox")
     prefix, raw = fetched[0]
     return _message_detail(prefix, raw, mailbox)
+
+
+def _drafts_folder(conn: imaplib.IMAP4_SSL) -> str:
+    """The folder flagged \\Drafts, else one named Drafts (iCloud does not flag it)."""
+    folders = _list_folders(conn)
+    for folder in folders:
+        if "\\drafts" in (flag.lower() for flag in folder["flags"]):
+            return _safe_string(folder["name"], "drafts folder name")
+    if any(folder["name"] == "Drafts" for folder in folders):
+        return "Drafts"
+    raise MailToolError("No Drafts folder found in the mailbox")
+
+
+def _create_draft(
+    conn: imaplib.IMAP4_SSL, draft: EmailMessage, reply_to: tuple[str, int] | None
+) -> dict[str, Any]:
+    if reply_to is not None:
+        _thread_reply(conn, draft, *reply_to)
+    folder = _drafts_folder(conn)
+    saved_at = imaplib.Time2Internaldate(time.time())
+    try:
+        status, data = conn.append(_quote(folder), _DRAFT_FLAGS, saved_at, draft.as_bytes())
+    except (OSError, imaplib.IMAP4.abort):
+        raise MailToolError(
+            "Lost the connection while saving. The draft may already be in Drafts, so "
+            "check there before trying again"
+        ) from None
+    if status != "OK":  # imaplib returns NO instead of raising
+        raise MailToolError("iCloud refused to save the draft")
+    return {
+        "folder": folder,
+        "uid": _int_field(_APPENDUID_RE, data[0] or b""),
+        "summary": f'Draft saved to {folder} (not sent): "{draft["Subject"]}" to {draft["To"]}',
+    }
 
 
 def _mcp_text_content(payload: Any) -> list[dict[str, Any]]:
@@ -500,12 +656,54 @@ _GET_MESSAGE_META = NativeToolMeta(
     },
 )
 
+_ADDRESSES_SCHEMA = {
+    "type": "array",
+    "items": {"type": "string"},
+    "description": "Plain email addresses, e.g. alice@example.com (no display names).",
+}
+
+_CREATE_DRAFT_META = NativeToolMeta(
+    name="create_draft",
+    description=(
+        "Save a new plain-text email to the iCloud Drafts folder. This ONLY saves a draft: "
+        "it does not and cannot send anything. The owner reviews the draft and sends it "
+        "themselves from their mail app. Each call saves another draft; existing drafts "
+        "can't be edited or removed. Returns the folder, the new uid and a summary."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "to": _ADDRESSES_SCHEMA,
+            "cc": _ADDRESSES_SCHEMA,
+            "bcc": _ADDRESSES_SCHEMA,
+            "subject": {
+                "type": "string",
+                "description": (
+                    "Subject line. Required unless in_reply_to is given: a reply always "
+                    "uses 'Re: <original subject>' so that it threads."
+                ),
+            },
+            "body": {"type": "string", "description": "Plain-text body."},
+            "in_reply_to": {
+                "type": "object",
+                "description": "The message this draft replies to, so it threads in Mail.",
+                "properties": {
+                    "mailbox": {"type": "string", "description": "Folder the message is in."},
+                    "uid": {"type": "integer", "description": "Its uid from list/search results."},
+                },
+                "required": ["mailbox", "uid"],
+            },
+        },
+        "required": ["to", "body"],
+    },
+)
+
 
 # === CONNECTOR ===
 
 
 class IcloudMailConnector(NativeConnector):
-    """iCloud Mail native connector — read-only IMAP access to the owner's mailbox."""
+    """iCloud Mail native connector — read the owner's mailbox and save drafts, never send."""
 
     meta = ConnectorMeta(
         name="icloud_mail",
@@ -556,3 +754,34 @@ class IcloudMailConnector(NativeConnector):
         mailbox = _safe_string(mailbox, "mailbox")
         uid = _validate_uid(uid)
         return _mcp_text_content(await _with_imap(lambda conn: _get_message(conn, mailbox, uid)))
+
+    @native_tool(_CREATE_DRAFT_META)
+    async def create_draft(  # noqa: PLR0913 -- one keyword per documented tool argument
+        self,
+        *,
+        access_token: str = "",
+        to: list[str],
+        body: str,
+        subject: str = "",
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+        in_reply_to: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        recipients = {
+            "To": _validate_addresses(to, "to"),
+            "Cc": _validate_addresses(cc or [], "cc"),
+            "Bcc": _validate_addresses(bcc or [], "bcc"),
+        }
+        if not to:
+            raise MailToolError("Invalid to: at least one address is required")
+        body = _validate_body(body)
+        reply_to = None if in_reply_to is None else _validate_reply_target(in_reply_to)
+        if reply_to is None:
+            subject = _validate_subject(subject)
+        username, _ = await _credentials()
+        draft = _new_draft(username, recipients, body)
+        if reply_to is None:
+            draft["Subject"] = subject
+        return _mcp_text_content(
+            await _with_imap(lambda conn: _create_draft(conn, draft, reply_to))
+        )
