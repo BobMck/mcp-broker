@@ -20,6 +20,10 @@ With a destroy delay set on `monzo-refresh-token` (below), "destroy" disables a 
 once and deletes it when the delay ends. Google bills disabled versions, so don't leave
 them to pile up.
 
+**Run one broker instance only.** The access token, pending logins and the lock around
+refreshes belong to one process, and the history is a local file. This holds even with the
+Firestore store backend, which lets the rest of the broker run on several.
+
 ## 1. Create the Monzo client
 
 At [developers.monzo.com](https://developers.monzo.com), create an OAuth client:

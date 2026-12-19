@@ -8,8 +8,10 @@ delayed-destruction policy (destroy disables straight away).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs
@@ -70,6 +72,16 @@ def tx(tx_id: str, created: str, amount: int, **extra: Any) -> dict[str, Any]:
     return base
 
 
+def _slowly(handle: Callable[[httpx.Request], httpx.Response]) -> Any:
+    """Answer after giving way once, so calls made at the same time really do overlap."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0)
+        return handle(request)
+
+    return handler
+
+
 class FakeSecretManager:
     def __init__(self) -> None:
         # name -> list of [value, state]; version number is index + 1
@@ -88,7 +100,7 @@ class FakeSecretManager:
         router.get(METADATA_URL).respond(
             json={"access_token": "ya29.SENTINEL-GCP-TOKEN", "expires_in": 3600}
         )
-        router.route(url__startswith=SM).mock(side_effect=self._handle)
+        router.route(url__startswith=SM).mock(side_effect=_slowly(self._handle))
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer ya29.SENTINEL-GCP-TOKEN"
@@ -151,7 +163,7 @@ class FakeMonzo:
         self.pots: list[dict[str, Any]] = []
 
     def install(self, router: respx.Router) -> None:
-        router.route(url__startswith=MONZO).mock(side_effect=self._handle)
+        router.route(url__startswith=MONZO).mock(side_effect=_slowly(self._handle))
 
     def paths(self) -> list[str]:
         return [f"{method} {path}" for method, path, _ in self.requests]
