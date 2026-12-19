@@ -64,7 +64,11 @@ _SERVER_ERROR = 500
 _LOGIN_NEEDED = "Monzo needs you to log in again: open /monzo/login on the broker in your browser"
 
 
-class NotApprovedError(MonzoError):
+class ForbiddenError(MonzoError):
+    """Monzo answered 403."""
+
+
+class NotApprovedError(ForbiddenError):
     def __init__(self) -> None:
         super().__init__("Monzo is waiting for you to approve access in the Monzo app")
 
@@ -351,6 +355,7 @@ def _checked(reply: httpx.Response) -> dict[str, Any]:
             raise HistoryLockedError
         if "insufficient_permissions" in code:
             raise NotApprovedError
+        raise ForbiddenError("Monzo refused the request (HTTP 403)")
     raise MonzoError(f"Monzo refused the request (HTTP {reply.status_code})")
 
 

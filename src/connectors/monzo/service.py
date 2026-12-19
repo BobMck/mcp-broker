@@ -16,7 +16,7 @@ from datetime import timedelta
 from typing import Any, Literal
 
 from connectors.monzo import config
-from connectors.monzo.auth import MonzoSession, NotApprovedError
+from connectors.monzo.auth import ForbiddenError, MonzoSession
 from connectors.monzo.config import MonzoError
 from connectors.monzo.store import HistorySync, MonzoStore
 
@@ -79,7 +79,7 @@ class MonzoService:
         while config.utcnow() < deadline:
             try:
                 return await self.accounts()
-            except NotApprovedError:
+            except ForbiddenError:  # the exact code before approval is undocumented
                 await sleep(_APPROVAL_POLL_SECONDS)
         raise MonzoError("You didn't approve access in the Monzo app in time. Please log in again")
 
