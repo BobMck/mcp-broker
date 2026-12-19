@@ -92,6 +92,7 @@ MOVES = """
 moves:
   max_transfer_pence: 20000
   max_daily_pence: 30000
+  min_main_balance_pence: 5000
   allowed_pots: [pot_bills, pot_holiday]
   never_withdraw: [pot_bills]
 """
@@ -115,6 +116,8 @@ def test_without_move_rules_there_are_none(write) -> None:
     [
         ("  never_withdraw: [pot_bills]\n", "", "moves.never_withdraw"),
         ("  max_daily_pence: 30000\n", "", "moves.max_daily_pence"),
+        ("  min_main_balance_pence: 5000\n", "", "moves.min_main_balance_pence"),
+        ("balance_pence: 5000", "balance_pence: -1", "moves.min_main_balance_pence"),
         ("max_transfer_pence: 20000", "max_transfer_pence: 0", "moves.max_transfer_pence"),
         ("max_transfer_pence: 20000", "max_transfer_pence: 200.5", "moves.max_transfer_pence"),
         ("pot_holiday]", "../accounts]", "moves.allowed_pots"),

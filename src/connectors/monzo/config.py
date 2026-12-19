@@ -77,6 +77,9 @@ class MoveRules(_Strict):
 
     max_transfer_pence: int = Field(..., gt=0)
     max_daily_pence: int = Field(..., gt=0, description="Both directions added up, UK day")
+    min_main_balance_pence: int = Field(
+        ..., ge=0, description="A move into a pot must leave at least this much behind"
+    )
     allowed_pots: tuple[PotId, ...]
     never_withdraw: tuple[PotId, ...]
 

@@ -192,10 +192,11 @@ class PotMover:
         if pot_id not in pots:
             raise MonzoError("That pot is not one of the open pots on your current account")
         pot, main = pots[pot_id], (await self._service.balance(account_id))["balance"]
-        available = main if into_pot else pot["balance"]
+        if into_pot and main - amount < rules.min_main_balance_pence:
+            raise MonzoError(_too_low(main, rules.min_main_balance_pence, repeat=bool(earlier)))
         # An earlier attempt may already have taken this money, so let Monzo decide.
-        if amount > available and earlier is None:
-            raise MonzoError(f"Not enough money: only {_pounds(available)} is available")
+        if not into_pot and amount > pot["balance"] and earlier is None:
+            raise MonzoError(f"Not enough money: only {_pounds(pot['balance'])} is available")
         return _Plan(
             move=PotMove(
                 pot_id=pot_id,
@@ -276,6 +277,19 @@ def _record_outcome(event: str, details: dict[str, Any]) -> bool:
         logger.error("[monzo] The outcome of a move could not be written to the audit log")
         return False
     return True
+
+
+def _too_low(main: int, minimum: int, *, repeat: bool) -> str:
+    """Applies to repeats too: Monzo might carry one out again."""
+    text = (
+        f"That would leave less than {_pounds(minimum)} in the main account: at most "
+        f"{_pounds(max(main - minimum, 0))} can go into a pot now"
+    )
+    if repeat:
+        text += (
+            ". The earlier try at this move may already have gone through, so check the balances"
+        )
+    return text
 
 
 def _pounds(pence: int) -> str:
