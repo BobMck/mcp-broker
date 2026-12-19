@@ -322,6 +322,24 @@ async def test_an_old_unclear_move_is_not_mistaken_for_a_new_one(call, monzo, cl
     assert len(monzo.moved) == 2
 
 
+async def test_the_retry_window_runs_from_the_last_try(call, monzo, clock) -> None:
+    """Reusing the ID is the safe choice while the owner is still trying to settle a move."""
+    monzo.lose_replies = 2
+    await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)
+    clock.advance(hours=23)
+    await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)
+    clock.advance(hours=7)
+    await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)
+    assert len(monzo.moves()) == 3
+    assert len(monzo.moved) == 1
+
+
+async def test_an_unclear_answer_says_to_check_before_repeating(call, monzo) -> None:
+    monzo.lose_replies = 1
+    unclear = await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)
+    assert "Check the balances first" in unclear
+
+
 async def test_a_server_error_is_treated_as_unclear(call, monzo) -> None:
     monzo.fail_moves = [httpx.Response(502, text="LEAKY BODY")]
     first = await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)

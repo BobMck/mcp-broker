@@ -6,8 +6,9 @@ one move at a time. An append-only audit log (``data/monzo/audit.jsonl``) gets a
 before Monzo is asked and another with the outcome. The log is also the memory: today's
 total and unfinished moves are read back from it, so a restart resets nothing.
 
-Never twice: if Monzo's answer is lost, the attempt stays "unclear". Asking for the same
-move again within 24 hours reuses its ``dedupe_id``, which Monzo carries out only once.
+Not twice: if Monzo's answer is lost, the attempt stays "unclear". Asking for the same move
+again within 24 hours of the last try reuses its ``dedupe_id``. Monzo's docs say a repeated
+ID is carried out once, but not for how long, so the owner is told to check balances first.
 """
 
 from __future__ import annotations
@@ -220,8 +221,9 @@ class PotMover:
             if isinstance(problem, UnclearMoveError) or started:
                 _record_outcome("unclear", {**details, "reason": str(problem)})
                 raise MonzoError(
-                    f"{problem}. The money may or may not have moved. Check the balances, or ask "
-                    "for exactly the same move again within 24 hours: it can't go through twice"
+                    f"{problem}. The money may or may not have moved. Check the balances first. "
+                    "If it hasn't moved, ask for exactly the same move again: within 24 hours "
+                    "that repeats this one instead of starting a second"
                 ) from None
             _record_outcome("failed", {**details, "reason": str(problem)})
             raise MonzoError(f"{problem}. The money did not move") from None
@@ -232,8 +234,8 @@ class PotMover:
             notes.append("The outcome could not be written to the audit log.")
         if started:
             notes.append(
-                f"This settled an unclear attempt from {started}. Both count as one move, so the "
-                "balances may not change if the first attempt went through."
+                f"This settled an unclear attempt from {started}. Monzo treats both as one move, so "
+                "the balances won't change again if the first attempt went through."
             )
         sides = ("Current account", plan.pot_name)
         source, target = sides if plan.move.into_pot else sides[::-1]

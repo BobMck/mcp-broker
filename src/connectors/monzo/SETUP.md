@@ -113,8 +113,9 @@ stops `budget_status` and the money tools, and the error names the field.
   the broker editing its own log, make it append-only on the host:
   `sudo chattr +a data/monzo/audit.jsonl`.
 - **Lost replies:** if Monzo doesn't answer, the tool says the money may or may not have moved.
-  Asking for the same move again within 24 hours reuses the same `dedupe_id`, so it can't
-  go through twice.
+  Check the balances first. If it hasn't moved, ask for the same move again. Within 24 hours
+  of the last try that reuses the same `dedupe_id`, which Monzo's docs say is carried out
+  once. They don't say how long Monzo remembers it.
 
 ## 5. Enable and log in
 
