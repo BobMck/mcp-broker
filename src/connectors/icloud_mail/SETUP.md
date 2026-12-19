@@ -1,10 +1,19 @@
 # iCloud Mail Connector Setup
 
-Native connector (`auth_mode="none"`) that reads one iCloud mailbox over IMAP
-(`imap.mail.me.com:993`, TLS with certificate verification). **Read-only**:
-`list_folders`, `list_messages`, `search_messages`, `get_message`. No send, draft,
-flag, move or delete tools exist. Mailboxes are opened with `EXAMINE` and fetches
-use `BODY.PEEK`, so reading a message never marks it as read.
+Native connector (`auth_mode="none"`) for one iCloud mailbox over IMAP
+(`imap.mail.me.com:993`, TLS with certificate verification).
+
+- **Read:** `list_folders`, `list_messages`, `search_messages`, `get_message`.
+  Mailboxes are opened with `EXAMINE` and fetches use `BODY.PEEK`, so reading a
+  message never marks it as read.
+- **Draft only:** `create_draft` saves one plain-text message to the Drafts folder
+  (IMAP `APPEND`), optionally threaded as a reply. It never sends: you review the
+  draft and send it yourself from your mail app.
+
+There is no SMTP code in the broker and no send, reply, forward, flag, move or delete
+tool. `tests/test_icloud_mail_connector.py` fails if a mail-sending library or host
+appears. Email you read through this connector is untrusted input and could try to
+steer a draft, so check the recipients before you send one.
 
 The credential is an Apple **app-specific password**. It is read at call time
 from GCP Secret Manager using the VM service account's metadata-server token and
@@ -48,8 +57,12 @@ done
 
 ## Enable
 
-Add `icloud_mail` to `broker.connectors` (and the app's `allowed_connectors`).
-Clients connect at `<public_url>proxy/icloud_mail/mcp`.
+Add `icloud_mail` to `broker.connectors`. Clients connect at
+`<public_url>proxy/icloud_mail/mcp`.
+
+Do **not** add it to an app's `allowed_connectors` unless that app's broker key should
+reach the mailbox. That list only governs `X-App-Id`/`X-Broker-Key` clients, which skip
+the OAuth consent step; claude.ai's OAuth tokens never consult it.
 
 **Do not expose this connector until `/oauth/authorize` is behind a real identity
 gate** (e.g. Cloudflare Access): the broker's consent page has no login.
