@@ -14,7 +14,7 @@ from connectors.monzo import config as cfg
 from connectors.monzo import store as st
 from connectors.monzo.auth import HistoryLockedError
 
-NOW = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+NOW = datetime(2026, 12, 19, 12, 0, 0, 123456, tzinfo=UTC)  # microseconds, as in real life
 OPENED = "2024-01-10T09:00:00.000Z"
 DAY = timedelta(days=1)
 
@@ -149,6 +149,25 @@ async def test_a_full_page_sharing_one_timestamp_does_not_loop_forever(api, db, 
     monzo.transactions[ACCOUNT] = [tx(f"tx_{n:05d}", iso(NOW - DAY), -1) for n in range(100)]
     await _sync(api, db, full=True)
     assert len(_ids(db)) == 100
+
+
+@pytest.mark.parametrize("full", [True, False])
+async def test_a_sync_ends_when_the_clock_has_microseconds(api, db, full) -> None:
+    """Real clocks do; stored times only have milliseconds, so "now" was never reached."""
+    api.fail_after = 20  # plenty for a real sync; an endless one hits it
+    await st.HistorySync(api, db).sync(ACCOUNT, OPENED, full=full)
+    assert db.synced_to(ACCOUNT) is not None
+
+
+async def test_an_ordinary_sync_closes_a_recent_gap(api, db, monzo, clock) -> None:
+    """After a download that failed at the very end, nobody should have to log in again."""
+    db.save(ACCOUNT, monzo.transactions[ACCOUNT])
+    db.set_gap(ACCOUNT, iso(clock.now))
+    clock.advance(days=2)
+    monzo.transactions[ACCOUNT].append(tx("tx_new", iso(clock.now - DAY), -100))
+    await st.HistorySync(api, db).sync(ACCOUNT, OPENED, full=False)
+    assert "tx_new" in _ids(db)
+    assert db.gap_from(ACCOUNT) is None
 
 
 async def test_newest_first_pages_stop_the_download_instead_of_losing_history(

@@ -32,10 +32,13 @@ JOINT = "acc_joint"
 
 
 class Clock:
-    """A controllable clock; patched over ``config.utcnow``."""
+    """A controllable clock; patched over ``config.utcnow``.
+
+    Starts with microseconds, as real clocks do: stored times only have milliseconds.
+    """
 
     def __init__(self, start: datetime) -> None:
-        self.now = start
+        self.now = start.replace(microsecond=123456)
 
     def __call__(self) -> datetime:
         return self.now

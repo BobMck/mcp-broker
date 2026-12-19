@@ -177,6 +177,9 @@ class HistorySync:
             store.set_gap(account_id, format_time(synced) if synced else opened)
         start = max(overlap or "", format_time(floor))
         await self._download(account_id, start, now, lambda _: None)
+        gap = store.gap_from(account_id)
+        if gap is not None and parse_time(gap) >= parse_time(start):
+            store.clear_gap(account_id)  # this sync covered it
         store.set_synced(account_id, now)
 
     async def _download(
@@ -184,6 +187,7 @@ class HistorySync:
     ) -> None:
         """Fetch [start, end) oldest first, saving every page before asking for the next."""
         window = start
+        end = parse_time(format_time(end))  # drop microseconds, or ``window`` never reaches it
         while parse_time(window) < end:
             window_end = format_time(min(parse_time(window) + _WINDOW, end))
             since = window
