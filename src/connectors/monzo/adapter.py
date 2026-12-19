@@ -116,9 +116,9 @@ _MOVE_FIELDS: dict[str, Any] = {
 _MOVE_RULES = (
     " Happens straight away, so use it only when the owner asks for this move. The broker "
     "refuses pots that aren't on the owner's allowlist and anything over their transfer or "
-    "daily limit. If Monzo's answer is unclear, check the balances first, and only if the "
-    "money hasn't moved call again with the same values. Show the owner the result: from, to, "
-    "amount, balances."
+    "daily limit, and deposits that would leave too little in the current account. If Monzo's "
+    "answer is unclear, check the balances first, and only if the money hasn't moved call again "
+    "with the same values. Show the owner the result: from, to, amount, balances."
 )
 
 

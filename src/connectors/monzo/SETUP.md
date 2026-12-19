@@ -98,6 +98,7 @@ To turn on the money tools, add:
 moves:
   max_transfer_pence: 10000
   max_daily_pence: 20000                   # in and out added together, per UK day
+  min_main_balance_pence: 5000             # a move into a pot must leave at least this much
   allowed_pots: [pot_..., pot_...]         # every pot the tools may touch
   never_withdraw: [pot_...]                # deposit-only; must also be in allowed_pots
 ```
@@ -109,6 +110,9 @@ stops `budget_status` and the money tools, and the error names the field.
 ### How moves stay safe
 
 - **Limits:** today's total is read back from the audit log, so a restart doesn't reset it.
+- **Minimum balance:** a move into a pot is refused if it would leave less than
+  `min_main_balance_pence` in the main account. The balance is read just before the move, so a
+  card payment at the same moment can still take it lower.
 - **No audit log, no move:** if the log can't be read or written, the move is refused. To stop
   the broker editing its own log, make it append-only on the host:
   `sudo chattr +a data/monzo/audit.jsonl`.

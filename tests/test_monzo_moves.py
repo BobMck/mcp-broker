@@ -31,6 +31,7 @@ RULES = """
 moves:
   max_transfer_pence: 20000
   max_daily_pence: 30000
+  min_main_balance_pence: 5000
   allowed_pots: [pot_weekly, pot_bills, pot_gone]
   never_withdraw: [pot_bills]
 """
@@ -254,9 +255,42 @@ async def test_two_moves_at_once_cannot_both_pass_the_daily_limit(
     assert len(monzo.moves()) == 1
 
 
-async def test_moves_never_overdraw_either_side(call, monzo) -> None:
-    monzo.balances[ACCOUNT] = 99
-    assert "£0.99" in await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)
+async def test_a_deposit_must_leave_the_minimum_in_the_main_account(call, monzo) -> None:
+    monzo.balances[ACCOUNT] = 15000
+    refused = await call("move_to_pot", pot_id="pot_weekly", amount_pence=10001)
+    assert refused.startswith("ERROR")
+    assert "less than £50.00" in refused
+    assert "at most £100.00" in refused
+    assert monzo.moves() == []
+    assert [entry["event"] for entry in _audit()] == ["refused"]
+    exact = await call("move_to_pot", pot_id="pot_weekly", amount_pence=10000)
+    assert exact["current_account_balance"]["after"]["pence"] == 5000
+
+
+async def test_nothing_goes_into_a_pot_once_below_the_minimum(call, monzo) -> None:
+    monzo.balances[ACCOUNT] = 4999
+    assert "at most £0.00" in await call("move_to_pot", pot_id="pot_bills", amount_pence=1)
+    assert monzo.moves() == []
+
+
+async def test_money_can_come_back_from_a_pot_below_the_minimum(call, monzo) -> None:
+    monzo.balances[ACCOUNT] = 10
+    result = await call("move_from_pot", pot_id="pot_weekly", amount_pence=100)
+    assert result["current_account_balance"]["after"]["pence"] == 110
+
+
+async def test_repeating_a_deposit_cannot_go_below_the_minimum(call, monzo) -> None:
+    """Monzo doesn't say how long it remembers a repeat, so one could move money again."""
+    monzo.balances[ACCOUNT] = 25000
+    monzo.lose_replies = 1
+    await call("move_to_pot", pot_id="pot_weekly", amount_pence=20000)
+    repeat = await call("move_to_pot", pot_id="pot_weekly", amount_pence=20000)
+    assert "less than £50.00" in repeat
+    assert "may already have gone through" in repeat
+    assert len(monzo.moves()) == 1
+
+
+async def test_a_withdrawal_cannot_empty_a_pot_below_zero(call, monzo) -> None:
     monzo.pots[0]["balance"] = 50
     assert "£0.50" in await call("move_from_pot", pot_id="pot_weekly", amount_pence=51)
     assert monzo.moves() == []
@@ -413,13 +447,13 @@ async def test_refusing_a_repeat_does_not_mean_the_first_attempt_failed(call, mo
 
 
 async def test_a_repeat_is_allowed_when_the_first_attempt_took_the_money(call, monzo) -> None:
-    monzo.balances[ACCOUNT] = 20000
+    monzo.pots[0]["balance"] = 20000
     monzo.lose_replies = 1
-    await call("move_to_pot", pot_id="pot_weekly", amount_pence=20000)
-    assert monzo.balances[ACCOUNT] == 0
-    settled = await call("move_to_pot", pot_id="pot_weekly", amount_pence=20000)
+    await call("move_from_pot", pot_id="pot_weekly", amount_pence=20000)
+    assert _pot(monzo, "pot_weekly") == 0
+    settled = await call("move_from_pot", pot_id="pot_weekly", amount_pence=20000)
     assert "settled" in settled["note"]
-    assert monzo.balances[ACCOUNT] == 0
+    assert _pot(monzo, "pot_weekly") == 0
 
 
 @pytest.mark.parametrize("body", [{}, {"balance": None}, {"balance": "SENTINEL"}])
