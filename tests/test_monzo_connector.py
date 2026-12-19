@@ -224,6 +224,18 @@ async def test_any_403_before_approval_means_keep_waiting(
     assert service.stage == "ready"
 
 
+async def test_a_failed_login_leaves_its_reason_in_the_log(
+    service, monzo, caplog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(*args: Any, **kwargs: Any) -> None:
+        raise cfg.MonzoError("Monzo's rate limit was hit. Wait a minute and try again")
+
+    monkeypatch.setattr(service._sync, "sync", broken)
+    await _log_in(service, monzo)
+    assert service.stage == "failed"
+    assert "rate limit" in caplog.text
+
+
 async def test_login_gives_up_waiting_after_ten_minutes(
     service, monzo, clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

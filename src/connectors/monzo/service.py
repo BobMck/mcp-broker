@@ -68,6 +68,7 @@ class MonzoService:
                         await self._sync.sync(account["id"], account["created"], full=True)
             self.stage = "ready"
         except MonzoError as problem:
+            logger.warning("[monzo] Work after login failed: %s", problem)
             self.stage, self.problem = "failed", str(problem)
         except Exception as error:  # noqa: BLE001 -- a background task has no caller to report to
             logger.error("[monzo] Work after login failed: %s", type(error).__name__)
