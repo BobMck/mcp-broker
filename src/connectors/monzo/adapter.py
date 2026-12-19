@@ -5,8 +5,11 @@ Native connector for the owner's own Monzo account. auth_mode="none": it runs it
 Monzo login (/monzo/login) and keeps the refresh token in GCP Secret Manager, so the
 broker's token store is not involved. See SETUP.md.
 
-Every tool here is read-only. Text that other people write (payment references, merchant
-names) reaches the model, so the tool descriptions say to treat it as data.
+Six tools read. Two move money, only between the owner's current account and their own
+pots, under the rules in moves.py. Nothing here can pay anyone else.
+
+Text that other people write (payment references, merchant names) reaches the model, so
+the tool descriptions say to treat it as data.
 """
 
 from __future__ import annotations
@@ -20,10 +23,12 @@ from broker.connectors.native import NativeConnector, NativeToolMeta, native_too
 from broker.models.connector_config import ConnectorMeta
 from connectors.monzo import config, reports
 from connectors.monzo.config import MonzoError
+from connectors.monzo.moves import PotMover
 from connectors.monzo.reports import money
 from connectors.monzo.service import MonzoService
 
 SERVICE = MonzoService()
+MOVER = PotMover(SERVICE)
 
 _LIMIT_DEFAULT = 50
 _LIMIT_MAX = 500
@@ -104,6 +109,17 @@ _ACCOUNT_ID = {
 }
 _FROM = {"type": "string", "description": "First day, YYYY-MM-DD, UK time, inclusive."}
 _TO = {"type": "string", "description": "Last day, YYYY-MM-DD, UK time, inclusive."}
+_MOVE_FIELDS: dict[str, Any] = {
+    "pot_id": {"type": "string", "description": "Pot ID from list_pots, not its name."},
+    "amount_pence": {"type": "integer", "minimum": 1, "description": "Pence: 1500 is £15.00."},
+}
+_MOVE_RULES = (
+    " Happens straight away, so use it only when the owner asks for this move. The broker "
+    "refuses pots that aren't on the owner's allowlist and anything over their transfer or "
+    "daily limit. If Monzo's answer is unclear, check the balances first, and only if the "
+    "money hasn't moved call again with the same values. Show the owner the result: from, to, "
+    "amount, balances."
+)
 
 
 def _tool(name: str, description: str, required: tuple[str, ...] = (), **fields: Any) -> Any:
@@ -268,3 +284,26 @@ class MonzoConnector(NativeConnector):
             },
             warning,
         )
+
+    @_tool(
+        "move_to_pot",
+        "Move money from the owner's current account into one of their own pots." + _MOVE_RULES,
+        required=("pot_id", "amount_pence"),
+        **_MOVE_FIELDS,
+    )
+    async def move_to_pot(
+        self, *, access_token: str = "", pot_id: Any = None, amount_pence: Any = None
+    ) -> list[dict[str, Any]]:
+        return _reply(await MOVER.move(pot_id, amount_pence, into_pot=True))
+
+    @_tool(
+        "move_from_pot",
+        "Move money from one of the owner's own pots into their current account. Some pots are "
+        "deposit-only." + _MOVE_RULES,
+        required=("pot_id", "amount_pence"),
+        **_MOVE_FIELDS,
+    )
+    async def move_from_pot(
+        self, *, access_token: str = "", pot_id: Any = None, amount_pence: Any = None
+    ) -> list[dict[str, Any]]:
+        return _reply(await MOVER.move(pot_id, amount_pence, into_pot=False))

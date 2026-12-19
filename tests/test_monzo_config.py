@@ -84,3 +84,46 @@ def test_one_category_cannot_count_towards_two_lines(write) -> None:
     )
     with pytest.raises(cfg.MonzoError):
         cfg.load_config()
+
+
+# === MOVE RULES ===
+
+MOVES = """
+moves:
+  max_transfer_pence: 20000
+  max_daily_pence: 30000
+  allowed_pots: [pot_bills, pot_holiday]
+  never_withdraw: [pot_bills]
+"""
+
+
+def test_move_rules_load(write) -> None:
+    write(VALID + MOVES)
+    rules = cfg.load_config().moves
+    assert rules is not None
+    assert rules.max_transfer_pence == 20000
+    assert rules.allowed_pots == ("pot_bills", "pot_holiday")
+
+
+def test_without_move_rules_there_are_none(write) -> None:
+    write(VALID)
+    assert cfg.load_config().moves is None
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "field"),
+    [
+        ("  never_withdraw: [pot_bills]\n", "", "moves.never_withdraw"),
+        ("  max_daily_pence: 30000\n", "", "moves.max_daily_pence"),
+        ("max_transfer_pence: 20000", "max_transfer_pence: 0", "moves.max_transfer_pence"),
+        ("max_transfer_pence: 20000", "max_transfer_pence: 200.5", "moves.max_transfer_pence"),
+        ("pot_holiday]", "../accounts]", "moves.allowed_pots"),
+        # A typo here would otherwise leave the real pot open to withdrawals.
+        ("never_withdraw: [pot_bills]", "never_withdraw: [pot_bilsl]", "moves"),
+    ],
+)
+def test_unsafe_move_rules_are_refused(write, old, new, field) -> None:
+    assert old in MOVES
+    write(VALID + MOVES.replace(old, new))
+    with pytest.raises(cfg.MonzoError, match=field):
+        cfg.load_config()

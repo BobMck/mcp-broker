@@ -1,8 +1,8 @@
 """Stateful fakes for the two services the Monzo connector talks to (respx-mocked HTTP only).
 
 ``FakeMonzo`` models the behaviours the connector depends on: one-time refresh tokens,
-no permissions until the owner approves in the app, and full history only for the first
-five minutes after that. ``FakeSecretManager`` models version states, including the
+no permissions until the owner approves in the app, full history only for the first five
+minutes after that, and pot moves that happen once per dedupe_id. ``FakeSecretManager`` models version states, including the
 delayed-destruction policy (destroy disables straight away).
 """
 
@@ -164,6 +164,12 @@ class FakeMonzo:
         self.transactions: dict[str, list[dict[str, Any]]] = {ACCOUNT: []}
         self.balances: dict[str, int] = {ACCOUNT: 50000}
         self.pots: list[dict[str, Any]] = []
+        self.moved: dict[str, int] = {}  # dedupe_id -> amount
+        self.fail_moves: list[httpx.Response | Exception] = []  # nothing moves
+        self.lose_replies = 0  # the money moves, but the caller never hears back
+
+    def moves(self) -> list[dict[str, Any]]:
+        return [params for method, _, params in self.requests if method == "PUT"]
 
     def install(self, router: respx.Router) -> None:
         router.route(url__startswith=MONZO).mock(side_effect=_slowly(self._handle))
@@ -226,6 +232,8 @@ class FakeMonzo:
             return httpx.Response(200, json={"pots": self.pots})
         if path == "/transactions":
             return self._transactions(params)
+        if request.method == "PUT":
+            return self._move(path, params)
         raise AssertionError(f"unexpected Monzo call {request.method} {path}")
 
     def _transactions(self, params: dict[str, Any]) -> httpx.Response:
@@ -247,3 +255,24 @@ class FakeMonzo:
             and t["created"] < before
         ]  # fmt: skip
         return httpx.Response(200, json={"transactions": page[: int(params["limit"])]})
+
+    def _move(self, path: str, form: dict[str, Any]) -> httpx.Response:
+        if self.fail_moves:
+            failure = self.fail_moves.pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        _, _, pot_id, action = path.split("/")
+        account_field = {"deposit": "source_account_id", "withdraw": "destination_account_id"}
+        assert set(form) == {account_field[action], "amount", "dedupe_id"}
+        account, amount = form[account_field[action]], int(form["amount"])
+        pot = next(p for p in self.pots if p["id"] == pot_id)
+        if form["dedupe_id"] not in self.moved:
+            self.moved[form["dedupe_id"]] = amount
+            into_pot = amount if action == "deposit" else -amount
+            pot["balance"] += into_pot
+            self.balances[account] -= into_pot
+        if self.lose_replies:
+            self.lose_replies -= 1
+            raise httpx.ReadTimeout("SENTINEL-TIMEOUT")
+        return httpx.Response(200, json=pot)
