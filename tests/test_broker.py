@@ -1017,6 +1017,21 @@ class TestOAuthDiscovery:
         assert discovery.get_cached_metadata("test_conn") is metadata
 
     @respx.mock
+    @pytest.mark.parametrize("url", ["https://mcp.test.com/mcp", "https://mcp.test.com/mcp/"])
+    async def test_discover_metadata_for_a_server_with_a_path(self, url: str) -> None:
+        """RFC 9728 §3.1: the well-known part goes between the host and the path."""
+        respx.get("https://mcp.test.com/.well-known/oauth-protected-resource/mcp").mock(
+            return_value=Response(200, json=make_wellknown_resource())
+        )
+        respx.get("https://auth.test.com/.well-known/oauth-authorization-server").mock(
+            return_value=Response(200, json=make_wellknown_server())
+        )
+
+        metadata = await OAuthDiscovery().discover_metadata("test_conn", url)
+
+        assert metadata["token_endpoint"] == "https://auth.test.com/token"
+
+    @respx.mock
     async def test_discover_metadata_caches(self) -> None:
         """Second call returns cached result — no second HTTP call."""
         respx.get("https://mcp.test.com/.well-known/oauth-protected-resource").mock(

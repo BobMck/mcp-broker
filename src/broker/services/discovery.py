@@ -62,6 +62,13 @@ def _raise_for_discovery_status(response: httpx.Response, connector_name: str, l
     raise ValueError(f"OAuth {label} failed for {connector_name}: HTTP {response.status_code}")
 
 
+def _protected_resource_url(mcp_oauth_url: str) -> str:
+    """RFC 9728 §3.1: the well-known part goes between the host and the path, if there is one."""
+    parsed = urlparse(mcp_oauth_url)
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}/.well-known/oauth-protected-resource{path}"
+
+
 def _validate_https_url(url: str, label: str) -> None:
     """Reject non-HTTPS URLs to prevent SSRF via discovery responses.
 
@@ -179,7 +186,7 @@ class OAuthDiscovery:
         """Discover OAuth endpoints via RFC 8414 .well-known documents.
 
         Two-step discovery:
-        1. GET {mcp_oauth_url}/.well-known/oauth-protected-resource → authorization_servers[0]
+        1. GET {host}/.well-known/oauth-protected-resource{path} → authorization_servers[0]
         2. GET {auth_server}/.well-known/oauth-authorization-server → endpoint URLs
 
         Returns dict with keys: authorization_endpoint, token_endpoint, registration_endpoint.
@@ -207,7 +214,7 @@ class OAuthDiscovery:
         self, client: httpx.AsyncClient, connector_name: str, mcp_oauth_url: str
     ) -> str:
         """Step 1: Fetch protected resource metadata to find the authorization server."""
-        resource_url = f"{mcp_oauth_url.rstrip('/')}/.well-known/oauth-protected-resource"
+        resource_url = _protected_resource_url(mcp_oauth_url)
         logger.info("[Discovery] Fetching protected resource metadata: %s", resource_url)
         resource_response = await client.get(resource_url)
 

@@ -41,10 +41,11 @@ curl -fsSL https://mcp.cloudflare.com/.well-known/oauth-authorization-server
 #   "code_challenge_methods_supported": ["plain", "S256"]
 # }
 
-curl -fsSL https://mcp.cloudflare.com/.well-known/oauth-protected-resource
+# Re-verified 2026-12-20: the address without /mcp now returns 404.
+curl -fsSL https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp
 # → 200 JSON:
 # {
-#   "resource": "https://mcp.cloudflare.com",
+#   "resource": "https://mcp.cloudflare.com/mcp",
 #   "authorization_servers": ["https://mcp.cloudflare.com"],
 #   "bearer_methods_supported": ["header"],
 #   "resource_name": "Cloudflare API MCP Server"
@@ -88,6 +89,9 @@ account resources.
 
 ## Known Limitations
 
+- **Expect to reconnect about every 30 days.** The one login checked ended 30 days after it
+  was made. That is also the default in Cloudflare's `workers-oauth-provider` library, where
+  refreshing doesn't extend a login. Run `./start connect` again when it stops working.
 - Dynamic client secrets may expire — if `client_secret_expires_at` is non-zero in
   the registration response, re-registration will be needed after expiry.
 - Full tool coverage depends on the Cloudflare account plan (some enterprise features
