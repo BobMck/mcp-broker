@@ -12,8 +12,10 @@ Probe evidence (2026-06-29):
 
 from __future__ import annotations
 
+from base64 import b64encode
+
 from broker.connectors.base import BaseConnector
-from broker.models.connector_config import ConnectorMeta
+from broker.models.connector_config import AppConnectorCredentials, ConnectorMeta
 
 _CF_BASE = "https://mcp.cloudflare.com"
 
@@ -50,7 +52,15 @@ class CloudflareConnector(BaseConnector):
         mcp_oauth_url=f"{_CF_BASE}/mcp",
     )
 
-    # Standard Discovery flow — no hook overrides needed.
-    # Cloudflare supports both client_secret_basic and client_secret_post
-    # (token_endpoint_auth_methods_supported in the AS metadata), so the
-    # broker's default client_secret_post works without override.
+    def build_token_request_auth(
+        self,
+        credentials: AppConnectorCredentials,
+    ) -> tuple[dict, dict[str, str]]:
+        """Use HTTP Basic Auth, the method discovery registers the broker with.
+
+        Cloudflare supports others, but holds each client to the one it registered.
+        """
+        encoded = b64encode(
+            f"{credentials.client_id}:{credentials.client_secret}".encode()
+        ).decode()
+        return {"Authorization": f"Basic {encoded}"}, {}
