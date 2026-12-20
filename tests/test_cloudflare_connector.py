@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
+
 import pytest
 
 from broker.connectors.registry import ConnectorRegistry
+from broker.models.connector_config import AppConnectorCredentials
 
 
 @pytest.fixture(autouse=True)
@@ -37,3 +40,12 @@ class TestRegistration:
         assert cloudflare_connector.meta.uses_discovery is True
         # Cloudflare publishes its metadata for the /mcp endpoint only, not for the bare host.
         assert cloudflare_connector.meta.mcp_oauth_url == "https://mcp.cloudflare.com/mcp"
+
+
+class TestTokenAuth:
+    def test_credentials_go_in_the_header_as_registered(self, cloudflare_connector):
+        """Discovery registers as client_secret_basic; Cloudflare refuses any other method."""
+        credentials = AppConnectorCredentials(client_id="my_id", client_secret="my_secret")
+        headers, body = cloudflare_connector.build_token_request_auth(credentials)
+        assert headers == {"Authorization": f"Basic {b64encode(b'my_id:my_secret').decode()}"}
+        assert body == {}

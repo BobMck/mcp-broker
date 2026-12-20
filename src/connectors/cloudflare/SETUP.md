@@ -79,9 +79,9 @@ account resources.
 
 ## Provider Quirks
 
-- Cloudflare supports both `client_secret_basic` and `client_secret_post` for
-  token exchange — the broker's default (`client_secret_post`) works without an
-  override.
+- Cloudflare holds each client to the token auth method it registered with. The broker
+  registers as `client_secret_basic`, so the connector overrides the default
+  (`client_secret_post`), which gets `401 invalid_client` (checked 2026-12-20).
 - PKCE S256 is supported (listed in `code_challenge_methods_supported`).
 - `client_id_metadata_document_supported: false` — the broker does not need to
   serve a client metadata document.
