@@ -5,7 +5,7 @@ Native connector for the owner's own Monzo account. auth_mode="none": it runs it
 Monzo login (/monzo/login) and keeps the refresh token in GCP Secret Manager, so the
 broker's token store is not involved. See SETUP.md.
 
-Six tools read. Two move money, only between the owner's current account and their own
+Seven tools read. Three move money, only between the owner's current account and their own
 pots, under the rules in moves.py. Nothing here can pay anyone else.
 
 Text that other people write (payment references, merchant names) reaches the model, so
@@ -21,7 +21,7 @@ from typing import Any
 
 from broker.connectors.native import NativeConnector, NativeToolMeta, native_tool
 from broker.models.connector_config import ConnectorMeta
-from connectors.monzo import config, reports
+from connectors.monzo import config, covers, reports
 from connectors.monzo.config import MonzoError
 from connectors.monzo.moves import PotMover
 from connectors.monzo.reports import money
@@ -307,3 +307,49 @@ class MonzoConnector(NativeConnector):
         self, *, access_token: str = "", pot_id: Any = None, amount_pence: Any = None
     ) -> list[dict[str, Any]]:
         return _reply(await MOVER.move(pot_id, amount_pence, into_pot=False))
+
+    @_tool(
+        "list_uncovered_transactions",
+        "Card and Direct Debit payments from the current account in the last 7 days that no pot "
+        "has paid back yet, newest first. Each has the pot the owner's rules suggest, or "
+        "'unmapped' (ask the owner which pot), and whether it is ready to cover. Payments "
+        "already paid back another way, and those the owner never covers, are listed apart."
+        + _UNTRUSTED,
+    )
+    async def list_uncovered_transactions(self, *, access_token: str = "") -> list[dict[str, Any]]:
+        rules = covers.cover_rules()
+        account = await SERVICE.account(None)
+        warning = await SERVICE.refresh_history(account)
+        pots = await SERVICE.pots(account["id"])
+        return _reply(covers.uncovered(SERVICE.store, account["id"], rules, pots), warning)
+
+    @_tool(
+        "cover_transaction",
+        "Pay the current account back for one payment: moves exactly that payment's amount from "
+        "a pot. Each payment can be covered once. With dry_run true it reports what would happen "
+        "and moves nothing; otherwise it happens straight away, so use it only when the owner "
+        "asks. The broker refuses payments that are older than 7 days, not settled, already paid "
+        "back or never covered, and applies the owner's pot allowlist and limits. If Monzo's "
+        "answer is unclear, check list_uncovered_transactions before trying again. Show the owner "
+        "the result: payment, pot, amount, balances." + _UNTRUSTED,
+        required=("transaction_id", "pot_id"),
+        transaction_id={
+            "type": "string",
+            "description": "ID from list_uncovered_transactions.",
+        },
+        pot_id=_MOVE_FIELDS["pot_id"],
+        dry_run={
+            "type": "boolean",
+            "default": False,
+            "description": "true: only report what would happen.",
+        },
+    )
+    async def cover_transaction(
+        self,
+        *,
+        access_token: str = "",
+        transaction_id: Any = None,
+        pot_id: Any = None,
+        dry_run: Any = False,
+    ) -> list[dict[str, Any]]:
+        return _reply(await MOVER.cover(transaction_id, pot_id, dry_run=dry_run))

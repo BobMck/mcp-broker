@@ -527,6 +527,12 @@ async def test_a_damaged_audit_log_stops_moves(call, monzo) -> None:
     assert len(monzo.moves()) == 1
 
 
+async def test_a_refusal_without_an_amount_does_not_block_later_moves(call, monzo) -> None:
+    await call("move_to_pot", pot_id="pot_weekly", amount_pence="100")
+    result = await call("move_to_pot", pot_id="pot_weekly", amount_pence=100)
+    assert result["moved"]["pence"] == 100
+
+
 async def test_the_audit_log_is_private_and_only_ever_grows(call) -> None:
     await call("move_to_pot", pot_id="pot_weekly", amount_pence=1)
     path = cfg.DATA_DIR / "audit.jsonl"

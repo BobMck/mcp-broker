@@ -9,6 +9,9 @@ total and unfinished moves are read back from it, so a restart resets nothing.
 Not twice: if Monzo's answer is lost, the attempt stays "unclear". Asking for the same move
 again within 24 hours of the last try reuses its ``dedupe_id``. Monzo's docs say a repeated
 ID is carried out once, but not for how long, so the owner is told to check balances first.
+
+A cover is a withdrawal of one payment's exact amount, under the same rules. The payment is
+claimed in the database before Monzo is asked, and only a clear refusal releases the claim.
 """
 
 from __future__ import annotations
@@ -17,13 +20,14 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
 import uuid
 from datetime import date, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from connectors.monzo import config
+from connectors.monzo import config, covers
 from connectors.monzo.auth import PotMove, UnclearMoveError
 from connectors.monzo.config import MonzoError, MoveRules
 from connectors.monzo.reports import money, uk_time
@@ -34,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _RETRY_WINDOW = timedelta(hours=24)
 _POT_ID_RE = re.compile(r"pot_[A-Za-z0-9_]{1,64}")
+_TX_ID_RE = re.compile(r"tx_[A-Za-z0-9_]{1,64}")
 _NOT_AVAILABLE = "not available"
 
 
@@ -42,14 +47,15 @@ _NOT_AVAILABLE = "not available"
 
 class AuditEntry(BaseModel):
     time: str
-    event: Literal["refused", "attempt", "done", "failed", "unclear"]
+    event: Literal["refused", "attempt", "done", "failed", "unclear", "dry_run"]
     dedupe_id: str | None = None
     direction: Literal["to_pot", "from_pot"]
     pot_id: str
     pot_name: str | None = None
-    amount_pence: int | None
+    amount_pence: int | None = None  # left out when a refusal came before it was known
     pot_balance_pence: int | None = None
-    reason: str | None = None
+    transaction_id: str | None = None  # only for a cover
+    reason: str | None = None  # for a dry run: why the real thing would be refused
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -159,21 +165,60 @@ class PotMover:
             "direction": "to_pot" if into_pot else "from_pot",
             "pot_id": pot_id,
             "amount_pence": amount_pence,
+            "transaction_id": None,  # so that it never repeats an unclear cover
         }
         async with self._lock:
             try:
                 plan = await self._check(wanted)
             except MonzoError as refusal:
-                is_id = isinstance(pot_id, str) and _POT_ID_RE.fullmatch(pot_id)
-                shown = {
-                    "pot_id": pot_id if is_id else "(not a pot ID)",
-                    "amount_pence": amount_pence if type(amount_pence) is int else None,
-                }
-                _record("refused", {**wanted, **shown, "reason": str(refusal)})
+                _record_refusal("refused", wanted, refusal)
                 raise
             details = {**wanted, "pot_name": plan.pot_name, "dedupe_id": plan.move.dedupe_id}
             _record("attempt", details)
             return await self._carry_out(plan, details)
+
+    async def cover(self, transaction_id: Any, pot_id: Any, *, dry_run: Any) -> dict[str, Any]:
+        """Pay the current account back for one payment. Arguments come from the client."""
+        wanted = {
+            "direction": "from_pot",
+            "pot_id": pot_id,
+            "amount_pence": None,
+            "transaction_id": transaction_id,
+        }
+        async with self._lock:
+            try:
+                if type(dry_run) is not bool:
+                    raise MonzoError("dry_run must be true or false")
+                payment = await self._payment(transaction_id)
+                wanted["amount_pence"] = -payment["amount"]
+                plan = await self._check(wanted)
+                claim = self._service.store.covers().get(transaction_id)
+                if claim and plan.earlier is None:  # another pot, or more than 24 hours ago
+                    raise MonzoError(
+                        "An earlier try at covering that payment may have gone through. Check the "
+                        "balances. Only the same cover, within 24 hours, can be repeated"
+                    )
+            except MonzoError as refusal:
+                _record_refusal("dry_run" if dry_run is True else "refused", wanted, refusal)
+                raise
+            details = {**wanted, "pot_name": plan.pot_name}
+            covered = {"covered": covers.describe(payment)}
+            if dry_run:
+                _record("dry_run", details)
+                return {"dry_run": True, **covered, **_preview(plan)}
+            details["dedupe_id"] = plan.move.dedupe_id
+            _record("attempt", details)
+            self._service.store.claim_cover(transaction_id, plan.move.pot_id, plan.move.dedupe_id)
+            return {**covered, **await self._carry_out(plan, details)}
+
+    async def _payment(self, transaction_id: Any) -> sqlite3.Row:
+        if not isinstance(transaction_id, str) or not _TX_ID_RE.fullmatch(transaction_id):
+            raise MonzoError("Invalid transaction_id (copy it from list_uncovered_transactions)")
+        rules = covers.cover_rules()
+        account = await self._service.account(None)
+        self._service.history_changed()  # a move made in the app a moment ago must count
+        await self._service.refresh_history(account)
+        return covers.check_payment(self._service.store, account["id"], transaction_id, rules)
 
     async def _check(self, wanted: dict[str, Any]) -> _Plan:
         rules = _apply_rules(wanted)
@@ -227,12 +272,16 @@ class PotMover:
                     "that repeats this one instead of starting a second"
                 ) from None
             _record_outcome("failed", {**details, "reason": str(problem)})
+            if details["transaction_id"]:
+                self._service.store.release_cover(details["transaction_id"])
             raise MonzoError(f"{problem}. The money did not move") from None
         self._service.history_changed()
         balance = pot.get("balance")
         pot_after = balance if isinstance(balance, int) else None  # never fail a finished move
         if not _record_outcome("done", {**details, "pot_balance_pence": pot_after}):
             notes.append("The outcome could not be written to the audit log.")
+        if details["transaction_id"]:
+            self._finish_cover(details["transaction_id"])
         if started:
             notes.append(
                 f"This settled an unclear attempt from {started}. Monzo treats both as one move, so "
@@ -256,6 +305,13 @@ class PotMover:
         }
         return {**result, "note": " ".join(notes)} if notes else result
 
+    def _finish_cover(self, transaction_id: str) -> None:
+        """The claim already blocks a second cover, so a problem here must not look like one."""
+        try:
+            self._service.store.finish_cover(transaction_id)
+        except sqlite3.Error:
+            logger.error("[monzo] A finished cover could not be marked as done")
+
     async def _main_balance(self, account_id: str) -> Any:
         """For display only: the move is already done, so a problem here must not look like one."""
         try:
@@ -267,6 +323,44 @@ class PotMover:
 def _record(event: str, details: dict[str, Any]) -> None:
     entry = {"time": format_time(config.utcnow()), "event": event, **details}
     _write_log(AuditEntry.model_validate(entry))
+
+
+def _record_refusal(event: str, wanted: dict[str, Any], refusal: MonzoError) -> None:
+    """Log what was asked, without repeating text that isn't the ID or number it should be."""
+    pot_id, amount, transaction_id = (
+        wanted[field] for field in ("pot_id", "amount_pence", "transaction_id")
+    )
+    shown = {
+        "pot_id": pot_id if _is_id(_POT_ID_RE, pot_id) else "(not a pot ID)",
+        "amount_pence": amount if type(amount) is int else None,
+        "transaction_id": transaction_id,
+        "reason": str(refusal),
+    }
+    if transaction_id is not None and not _is_id(_TX_ID_RE, transaction_id):
+        shown["transaction_id"] = "(not a transaction ID)"
+    _record(event, {**wanted, **shown})
+
+
+def _is_id(pattern: re.Pattern[str], value: Any) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _preview(plan: _Plan) -> dict[str, Any]:
+    amount = plan.move.amount_pence
+    return {
+        "would_move": money(amount),
+        "from": plan.pot_name,
+        "to": "Current account",
+        "pot_balance": {
+            "now": money(plan.pot_before),
+            "after": money(plan.pot_before - amount),
+        },
+        "current_account_balance": {
+            "now": money(plan.main_before),
+            "after": money(plan.main_before + amount),
+        },
+        "left_today_after": money(plan.left_today),
+    }
 
 
 def _record_outcome(event: str, details: dict[str, Any]) -> bool:

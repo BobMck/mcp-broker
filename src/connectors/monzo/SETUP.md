@@ -5,11 +5,12 @@ is not for public apps: you may only connect your own account, or a few people y
 explicitly allow. This connector allows exactly one Monzo user, the first to log in.
 
 **Read tools:** `list_accounts`, `get_balance`, `list_pots`, `list_transactions`,
-`spending_summary`, `budget_status`.
+`spending_summary`, `budget_status`, `list_uncovered_transactions`.
 
-**Money tools:** `move_to_pot` and `move_from_pot`, between your current account and your own
-pots only. Nothing here can pay anyone else. They are off until you add `moves` to
-`monzo.yaml` (step 4), and they act straight away, with no confirmation step.
+**Money tools:** `move_to_pot`, `move_from_pot` and `cover_transaction`, between your current
+account and your own pots only. Nothing here can pay anyone else. They are off until you add
+`moves` to `monzo.yaml` (step 4), and they act straight away, with no confirmation step.
+`cover_transaction` pays your current account back for one payment; it also needs `covers`.
 
 ## How it handles credentials
 
@@ -18,8 +19,8 @@ pots only. Nothing here can pay anyone else. They are off until you add `moves` 
 | Client ID and secret | Secret Manager: `monzo-client-id`, `monzo-client-secret`. Read when needed, never in `.env` |
 | Refresh token | Secret Manager: `monzo-refresh-token`. Each refresh adds a version, then destroys the older ones |
 | Access token | Memory only. A restart fetches a new one with the refresh token |
-| Transactions | `data/monzo/monzo.db` (SQLite, mode 600) |
-| Every move, refusal and failure | `data/monzo/audit.jsonl` (mode 600, only ever appended to) |
+| Transactions, and which payments are covered | `data/monzo/monzo.db` (SQLite, mode 600) |
+| Every move, refusal, failure and dry run | `data/monzo/audit.jsonl` (mode 600, only ever appended to) |
 
 With a destroy delay set on `monzo-refresh-token` (below), "destroy" disables a version at
 once and deletes it when the delay ends. Google bills disabled versions, so don't leave
@@ -103,6 +104,24 @@ moves:
   never_withdraw: [pot_...]                # deposit-only; must also be in allowed_pots
 ```
 
+To pay the current account back from pots, also add:
+
+```yaml
+covers:
+  never: [example streaming, example bank]   # payments no pot ever pays back
+  pots:                                      # the first pot that matches wins
+    - pot_id: pot_...                        # fuel: before the shop's own rule
+      merchants: [example shop pay at pump]
+      merchant_codes: ["5541", "5542"]       # card networks' shop types (MCC), in quotes
+    - pot_id: pot_...                        # food
+      merchants: [example shop]
+      categories: [groceries]                # only when no merchant rule matches
+```
+
+Names are matched as whole words in the merchant, payee or description, ignoring case and
+apostrophes. Use the text Monzo shows in `list_transactions`, which is often cut short. Each
+pot must be in `allowed_pots` and not in `never_withdraw`.
+
 The file is read on every call. With a Docker mount of this single file, recreate the
 container after replacing it: the mount keeps showing the old one. A mistake in the file
 stops `budget_status` and the money tools, and the error names the field.
@@ -120,6 +139,22 @@ stops `budget_status` and the money tools, and the error names the field.
   Check the balances first. If it hasn't moved, ask for the same move again. Within 24 hours
   of the last try that reuses the same `dedupe_id`, which Monzo's docs say is carried out
   once. They don't say how long Monzo remembers it.
+
+### How covers stay safe
+
+- **What can be covered:** settled card payments and Direct Debits out of the current account,
+  up to 7 days old. Bank transfers, Monzo Flex, refunds and the `never` list can't be.
+- **Once each:** the payment is claimed in the database before Monzo is asked. If Monzo's
+  answer is lost, only the same cover can be repeated.
+- **Already paid back:** a payment is refused if its exact amount also came back from a pot
+  (for example, by hand in the app), from Flex, or as a full refund. Partial refunds aren't
+  noticed. Two payments of the same amount need two amounts back.
+- **`dry_run: true`** runs every check, writes a `dry_run` line to the audit log and moves
+  nothing.
+- **Nothing covers payments by itself.** Someone has to ask for each one.
+
+Going back to a version without covers stops every money tool once the log holds a cover or a
+dry run: older versions refuse to move money when they can't read a line.
 
 ## 5. Enable and log in
 

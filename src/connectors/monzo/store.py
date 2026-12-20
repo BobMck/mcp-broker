@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS transactions (
     id TEXT PRIMARY KEY, account_id TEXT NOT NULL, created TEXT NOT NULL, raw TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions (account_id, created);
+CREATE TABLE IF NOT EXISTS covers (
+    transaction_id TEXT PRIMARY KEY, pot_id TEXT NOT NULL, dedupe_id TEXT NOT NULL,
+    claimed TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0
+);
 DROP VIEW IF EXISTS tx;
 CREATE VIEW tx AS
 SELECT *, (pot_id IS NOT NULL OR scheme = 'uk_retail_pot') AS is_pot FROM (
@@ -53,6 +57,8 @@ SELECT *, (pot_id IS NOT NULL OR scheme = 'uk_retail_pot') AS is_pot FROM (
             WHEN 'object' THEN json_extract(raw, '$.merchant.name') END AS merchant,
         json_extract(raw, '$.counterparty.name') AS counterparty,
         COALESCE(json_extract(raw, '$.include_in_spending'), 1) AS in_spending,
+        json_extract(raw, '$.metadata.mcc') AS merchant_code,
+        COALESCE(json_extract(raw, '$.dedupe_id'), '') AS dedupe_id,
         COALESCE(
             json_extract(raw, '$.metadata.pot_id'),
             CASE WHEN json_extract(raw, '$.description') GLOB 'pot_*'
@@ -94,6 +100,31 @@ class MonzoStore:
         rows = [(t["id"], account_id, t["created"], json.dumps(t)) for t in transactions]
         with self._connect() as connection:
             connection.executemany("INSERT OR REPLACE INTO transactions VALUES (?, ?, ?, ?)", rows)
+
+    # --- payments covered from a pot ---
+
+    def covers(self) -> dict[str, sqlite3.Row]:
+        """Claimed payments by transaction ID. Not ``done``: Monzo's answer never arrived."""
+        return {row["transaction_id"]: row for row in self.query("SELECT * FROM covers")}
+
+    def claim_cover(self, transaction_id: str, pot_id: str, dedupe_id: str) -> None:
+        """Before Monzo is asked, so that nothing can cover the payment a second time."""
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO covers VALUES (?, ?, ?, ?, 0)",
+                (transaction_id, pot_id, dedupe_id, format_time(config.utcnow())),
+            )
+
+    def finish_cover(self, transaction_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE covers SET done = 1 WHERE transaction_id = ?", (transaction_id,)
+            )
+
+    def release_cover(self, transaction_id: str) -> None:
+        """Only when Monzo said no, so the money certainly did not move."""
+        with self._connect() as connection:
+            connection.execute("DELETE FROM covers WHERE transaction_id = ?", (transaction_id,))
 
     # --- bookkeeping ---
 

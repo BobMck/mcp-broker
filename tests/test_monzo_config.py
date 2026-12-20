@@ -130,3 +130,51 @@ def test_unsafe_move_rules_are_refused(write, old, new, field) -> None:
     write(VALID + MOVES.replace(old, new))
     with pytest.raises(cfg.MonzoError, match=field):
         cfg.load_config()
+
+
+# === COVER RULES ===
+
+COVERS = """
+covers:
+  never: [streamly]
+  pots:
+    - {pot_id: pot_holiday, merchants: [corner shop], merchant_codes: ["5541"], categories: [gifts]}
+"""
+
+
+def test_cover_rules_load(write) -> None:
+    write(VALID + MOVES + COVERS)
+    rules = cfg.load_config().covers
+    assert rules is not None
+    assert rules.never == ("streamly",)
+    assert rules.pots[0].merchant_codes == ("5541",)
+
+
+def test_without_cover_rules_there_are_none(write) -> None:
+    write(VALID + MOVES)
+    assert cfg.load_config().covers is None
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("pot_id: pot_holiday", "pot_id: pot_holidya"),  # not in allowed_pots
+        ("pot_id: pot_holiday", "pot_id: pot_bills"),  # deposit-only, so it can't pay back
+        ('["5541"]', '["fuel"]'),
+        ('["5541"]', "[5541]"),  # unquoted: a code like 0742 would lose its zero
+        ("merchants: [corner shop]", 'merchants: [""]'),
+        ("never: [streamly]", "never: [s]"),  # one letter would match far too much
+        ("  never: [streamly]\n", ""),
+    ],
+)
+def test_unsafe_cover_rules_are_refused(write, old, new) -> None:
+    assert old in COVERS
+    write(VALID + MOVES + COVERS.replace(old, new))
+    with pytest.raises(cfg.MonzoError, match="covers|file"):
+        cfg.load_config()
+
+
+def test_cover_rules_need_move_rules(write) -> None:
+    write(VALID + COVERS)
+    with pytest.raises(cfg.MonzoError):
+        cfg.load_config()
