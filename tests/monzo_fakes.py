@@ -272,6 +272,12 @@ class FakeMonzo:
             into_pot = amount if action == "deposit" else -amount
             pot["balance"] += into_pot
             self.balances[account] -= into_pot
+            # Monzo's own ID for a pot transfer ends with the caller's dedupe_id.
+            shown_id = f"{pot_id}:{account}:{action}:{self.user_id}:{form['dedupe_id']}"
+            self.transactions[account].append(
+                tx(f"tx_move{len(self.moved)}", iso(self.clock.now), -into_pot, pot=pot_id,
+                   dedupe_id=shown_id)
+            )  # fmt: skip
         if self.lose_replies:
             self.lose_replies -= 1
             raise httpx.ReadTimeout("SENTINEL-TIMEOUT")

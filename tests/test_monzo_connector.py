@@ -20,7 +20,7 @@ from connectors.monzo import config as cfg
 from connectors.monzo.service import MonzoService
 
 CALLBACK = "https://broker.example.com/monzo/callback"
-MONEY_TOOLS = {"move_to_pot", "move_from_pot"}
+MONEY_TOOLS = {"move_to_pot", "move_from_pot", "cover_transaction"}
 READ_TOOLS = {
     "list_accounts",
     "get_balance",
@@ -28,6 +28,7 @@ READ_TOOLS = {
     "list_transactions",
     "spending_summary",
     "budget_status",
+    "list_uncovered_transactions",
 }
 
 CONFIG = """
@@ -39,6 +40,15 @@ budget:
   - {name: Emergency, target_pence: 90000, pot_id: pot_emergency}
   - {name: Holiday, monthly_pence: 10000}
   - {name: Float, monthly_pence: 15000, main_account: true}
+moves:
+  max_transfer_pence: 20000
+  max_daily_pence: 30000
+  min_main_balance_pence: 5000
+  allowed_pots: [pot_weekly]
+  never_withdraw: []
+covers:
+  never: [streamly]
+  pots: [{pot_id: pot_weekly, categories: [groceries]}]
 """
 
 

@@ -91,10 +91,35 @@ class MoveRules(_Strict):
         return self
 
 
+# Two letters at least: shorter names would match far too much.
+ShopName = Annotated[str, Field(min_length=2)]
+
+
+class CoverRule(_Strict):
+    """The payments one pot pays back."""
+
+    pot_id: PotId
+    merchants: tuple[ShopName, ...] = Field(default=(), description="Matched as whole words")
+    merchant_codes: tuple[Annotated[str, Field(pattern=r"^\d{4}$")], ...] = Field(
+        default=(), description="Card networks' shop types (MCC), e.g. petrol stations"
+    )
+    categories: tuple[str, ...] = Field(
+        default=(), description="Monzo categories, used when no merchant rule matches"
+    )
+
+
+class CoverRules(_Strict):
+    """Which pot pays the current account back for what. The first matching pot wins."""
+
+    never: tuple[ShopName, ...] = Field(..., description="Payments no pot ever pays back")
+    pots: tuple[CoverRule, ...]
+
+
 class MonzoConfig(_Strict):
     salary: SalaryRule
     budget: tuple[BudgetLine, ...]
     moves: MoveRules | None = Field(default=None, description="Unset: no money can be moved")
+    covers: CoverRules | None = Field(default=None, description="Unset: no payment is covered")
     current_account_id: str | None = Field(
         default=None, description="Only needed when there is more than one personal account"
     )
@@ -104,6 +129,15 @@ class MonzoConfig(_Strict):
         used = Counter(category for line in self.budget for category in line.categories)
         if any(count > 1 for count in used.values()):
             raise ValueError("a category may count towards only one budget line")
+        return self
+
+    @model_validator(mode="after")
+    def _covers_use_pots_that_allow_withdrawals(self) -> MonzoConfig:
+        if self.covers is None:
+            return self
+        usable = set(self.moves.allowed_pots) - set(self.moves.never_withdraw) if self.moves else ()
+        if not {rule.pot_id for rule in self.covers.pots} <= set(usable):
+            raise ValueError("covers has a pot that moves does not allow withdrawals from")
         return self
 
 
