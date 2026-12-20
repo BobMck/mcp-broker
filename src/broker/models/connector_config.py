@@ -87,7 +87,10 @@ class ConnectorMeta(BaseModel):
     # Presence means "use discovery + dynamic registration instead of static credentials"
     mcp_oauth_url: str | None = Field(
         default=None,
-        description="MCP OAuth server base URL for discovery (e.g. 'https://mcp.notion.com')",
+        description=(
+            "MCP server URL for discovery (e.g. 'https://mcp.notion.com'). Include the path if "
+            "the server publishes its metadata for one (e.g. 'https://mcp.cloudflare.com/mcp')"
+        ),
     )
 
     # JSON-RPC method allowlist — broker rejects any method not in this set.

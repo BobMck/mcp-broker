@@ -46,7 +46,8 @@ class CloudflareConnector(BaseConnector):
         oauth_token_url=f"{_CF_BASE}/token",  # noqa: S106 — endpoint URL, not a password
         scopes=(),
         # Discovery — triggers MCP OAuth flow (RFC 8414 + RFC 7591).
-        mcp_oauth_url=_CF_BASE,
+        # With the path: Cloudflare publishes its metadata for /mcp, not for the bare host.
+        mcp_oauth_url=f"{_CF_BASE}/mcp",
     )
 
     # Standard Discovery flow — no hook overrides needed.

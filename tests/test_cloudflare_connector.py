@@ -35,4 +35,5 @@ class TestRegistration:
 
     def test_is_discovery_flavour(self, cloudflare_connector):
         assert cloudflare_connector.meta.uses_discovery is True
-        assert cloudflare_connector.meta.mcp_oauth_url == "https://mcp.cloudflare.com"
+        # Cloudflare publishes its metadata for the /mcp endpoint only, not for the bare host.
+        assert cloudflare_connector.meta.mcp_oauth_url == "https://mcp.cloudflare.com/mcp"
