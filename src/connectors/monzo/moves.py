@@ -52,7 +52,7 @@ class AuditEntry(BaseModel):
     direction: Literal["to_pot", "from_pot"]
     pot_id: str
     pot_name: str | None = None
-    amount_pence: int | None
+    amount_pence: int | None = None  # left out when a refusal came before it was known
     pot_balance_pence: int | None = None
     transaction_id: str | None = None  # only for a cover
     reason: str | None = None  # for a dry run: why the real thing would be refused

@@ -331,7 +331,7 @@ class MonzoConnector(NativeConnector):
         "asks. The broker refuses payments that are older than 7 days, not settled, already paid "
         "back or never covered, and applies the owner's pot allowlist and limits. If Monzo's "
         "answer is unclear, check list_uncovered_transactions before trying again. Show the owner "
-        "the result: payment, pot, amount, balances.",
+        "the result: payment, pot, amount, balances." + _UNTRUSTED,
         required=("transaction_id", "pot_id"),
         transaction_id={
             "type": "string",

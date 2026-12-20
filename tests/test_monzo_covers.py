@@ -507,3 +507,14 @@ async def test_a_cover_counts_before_monzo_shows_it_in_the_history(listed, call,
     assert "already covered" in await call(
         "cover_transaction", transaction_id="tx_1", pot_id="pot_food"
     )
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_a_refusal_without_an_amount_does_not_block_later_moves(
+    listed, call, monzo, dry_run
+) -> None:
+    await listed(card("tx_1"), card("tx_2", settled=""))
+    for refused in ("tx_2", "tx_unknown"):
+        await call("cover_transaction", transaction_id=refused, pot_id="pot_food", dry_run=dry_run)
+    result = await call("cover_transaction", transaction_id="tx_1", pot_id="pot_food")
+    assert result["moved"]["pence"] == 1250
