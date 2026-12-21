@@ -15,6 +15,7 @@ broker:
     - lifebot    # Native, auth_mode=none — read-only health summaries via LIFEBOT_API_URL + LIFEBOT_AGENT_KEY (see src/connectors/lifebot/SETUP.md)
     - icloud_mail  # Native, auth_mode=none — read + draft-only IMAP (never sends); app-specific password from Secret Manager at runtime (see src/connectors/icloud_mail/SETUP.md)
     - monzo      # Native, auth_mode=none — own Monzo account; needs monzo.yaml and oauth.consent_access_gate (see src/connectors/monzo/SETUP.md)
+    - code_jobs  # Native, auth_mode=none — starts Claude Code jobs on your own job runner; needs CODE_JOBS_RUNNER_URL, a token in Secret Manager and oauth.consent_access_gate (see src/connectors/code_jobs/SETUP.md)
   admin_key: ${BROKER_ADMIN_KEY}           # For /admin/* endpoints (X-Admin-Key header)
   encryption_keys:
     - ${BROKER_ENCRYPTION_KEY}
