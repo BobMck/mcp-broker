@@ -67,7 +67,8 @@ service account's metadata-server token and keeps it in memory only. It never go
 | `cancel_job` | `job_id` | Stops a queued or running job |
 
 The read-back is only an instruction to the client. To be asked before each new job, set
-`start_job`, `follow_up` and `cancel_job` to need approval in your client.
+`start_job` and `follow_up` to **Always ask** in Claude. **Needs approval** is weaker: when a
+chat is in Auto mode, Claude can run those tools without asking.
 
 ## Enable
 
