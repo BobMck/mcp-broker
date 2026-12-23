@@ -140,6 +140,21 @@ async def test_start_job_tells_the_caller_to_read_it_back_and_get_a_yes(connecto
         assert needed in text
 
 
+@pytest.mark.parametrize(
+    ("tool", "needed"),
+    [
+        ("start_job", "it is in the queue"),
+        ("job_status", "the job's title"),
+        ("follow_up", "queued or running, the message waits its turn"),
+        ("cancel_job", "If state is still running, it is still being stopped"),
+    ],
+)
+async def test_the_caller_is_told_what_is_really_happening(
+    connector, tool: str, needed: str
+) -> None:
+    assert needed in (await _tools(connector))[tool]["description"]
+
+
 @pytest.mark.parametrize("tool", ["job_status", "list_jobs", "follow_up"])
 async def test_job_output_is_described_as_data(connector, tool: str) -> None:
     text = (await _tools(connector))[tool]["description"]

@@ -148,7 +148,8 @@ _START_JOB_META = NativeToolMeta(
         "computer. BEFORE you call this, say the repo, the mode and a one-sentence summary of the "
         "job back to the user, and wait for a clear yes. Do this for every job, even when the "
         "request already sounded clear. It returns a job_id straight away and does not wait for "
-        "the job to finish, so tell the user it has started, not that it is done."
+        "the job to finish. Jobs run one at a time, so tell the user it is in the queue, not that "
+        "it has started or is done."
     ),
     input_schema={
         "type": "object",
@@ -186,10 +187,10 @@ _JOB_STATUS_META = NativeToolMeta(
     name="job_status",
     description=(
         "How a job is going. Leave job_id out for the most recent job. The answer is meant to be "
-        "read aloud: say the state and the summary, then needs_from_me if it is not empty. Mention "
-        "the times, branch, link or job_id only if the user asks. state is one of queued, running, "
-        "done, failed, blocked (it needs something from the user), cancelled or interrupted (the "
-        "runner restarted part-way)." + _DATA_NOTE
+        "read aloud: say the job's title, the state and the summary, then needs_from_me if it is "
+        "not empty. Mention the times, branch, link or job_id only if the user asks. state is one "
+        "of queued, running, done, failed, blocked (it needs something from the user), cancelled "
+        "or interrupted (the runner restarted part-way)." + _DATA_NOTE
     ),
     input_schema={"type": "object", "properties": {"job_id": _JOB_ID}},
 )
@@ -208,7 +209,8 @@ _FOLLOW_UP_META = NativeToolMeta(
     description=(
         "Send another message to a job. It carries on in the same Claude Code session, so it "
         "remembers the earlier work, and it keeps the same repo and mode. If the job is still "
-        "running, the message waits its turn. Send only what the user asked for." + _DATA_NOTE
+        "queued or running, the message waits its turn. Send only what the user asked for."
+        + _DATA_NOTE
     ),
     input_schema={
         "type": "object",
@@ -227,7 +229,8 @@ _CANCEL_JOB_META = NativeToolMeta(
     name="cancel_job",
     description=(
         "Stop a job that is queued or running, along with any messages waiting for it. This can "
-        "take a few seconds."
+        "take a few seconds. If state is still running, it is still being stopped, so do not say "
+        "it has stopped until job_status does."
     ),
     input_schema={"type": "object", "properties": {"job_id": _JOB_ID}, "required": ["job_id"]},
 )
