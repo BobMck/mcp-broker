@@ -65,6 +65,8 @@ Add `ebay` to `broker.connectors`. Clients connect at `<public_url>proxy/ebay/mc
   is kept in `data/ebay/usage.db`: one date and one number, nothing from eBay.
 - **Process-local state:** the app token is held in memory per process, and the count is a local
   file. With several replicas, each one has its own count.
+- **Postage in a search can be for Click & Collect:** eBay sends only its lowest figure there, and
+  home delivery can cost more. `get_listing` shows the delivery price.
 - **Personal data:** seller usernames, legal details and addresses are never copied. Emails,
   phone numbers and full UK postcodes are removed from seller text by pattern, and the seller's
   username is removed from descriptions. Some can still appear: a name or street, a UK phone
