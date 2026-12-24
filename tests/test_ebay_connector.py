@@ -375,6 +375,22 @@ async def test_postage_and_total(connector, web, options, postage, total) -> Non
     assert listing["buy_it_now"]["total_with_postage"] == total
 
 
+async def test_collection_without_postage_is_unknown_but_says_so(connector, web) -> None:
+    item = summary(pickupOptions=[{"pickupLocationType": "ARRANGED_LOCATION"}])
+    del item["shippingOptions"]
+    web.get(SEARCH).respond(json=found(item))
+    listing = (await ok(connector, "search_listings", query="sofa"))["listings"][0]
+    assert listing["postage"] == "unknown, collection offered"
+    assert listing["buy_it_now"]["total_with_postage"] == "unknown"
+
+
+async def test_search_says_its_postage_can_be_click_and_collect(connector, web) -> None:
+    web.get(SEARCH).respond(json=found(summary()))
+    note = (await ok(connector, "search_listings", query="lamp"))["postage_note"]
+    assert "Click & Collect" in note
+    assert "get_listing" in note
+
+
 async def test_ebay_warnings_are_passed_on(connector, web) -> None:
     warning = {"errorId": 12002, "message": "The filter price is invalid."}
     web.get(SEARCH).respond(json=found(summary(), warnings=[warning]))
