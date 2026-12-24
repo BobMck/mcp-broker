@@ -48,7 +48,7 @@ _VARIATIONS_MAX = 50
 _SUGGESTIONS_MAX = 5
 _VALUES_MAX = 30
 
-_NOT_FOUND = frozenset({11001, 11003, 11004})
+_NOT_FOUND = frozenset({11001, 11002, 11003, 11004, 11008})
 _HAS_VARIATIONS = 11006
 
 _BUYING = {"all": "AUCTION|FIXED_PRICE", "auction": "AUCTION", "buy_it_now": "FIXED_PRICE"}
@@ -71,17 +71,38 @@ _POSTCODE_RE = re.compile(r"[A-Z]{1,2}[0-9][A-Z0-9]?(?: ?[0-9][A-Z]{2})?")
 _CURRENCY_RE = re.compile(r"[A-Z]{3}")
 
 # Control characters, invisible characters, text-direction overrides and lone surrogates.
+# The last range can spell out whole sentences that only a model would see.
 _HIDDEN_RE = re.compile(
-    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ud800-\udfff]"
+    r"[\x00-\x08\x0e-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u180b-\u180f\u200b-\u200f"
+    r"\u202a-\u202e\u2060-\u206f\u3164\ud800-\udfff\ufe00-\ufe0f\ufeff\uffa0"
+    r"\U000e0000-\U000e0fff]"
+)
+# Tags that separate words. Others, like <b>, can sit in the middle of one.
+_BLOCK_TAG_RE = re.compile(
+    r"address|article|blockquote|br|center|d[dlt]|div|footer|form|h[1-6r]|header|img|li|main|nav"
+    r"|[ou]l|option|p|pre|section|table|tbody|t[dhr]|tfoot|thead"
 )
 # Bounded, so that a listing full of filler text can't make the search slow.
 _EMAIL_RE = re.compile(r"[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+")
+# UK numbers need all 11 digits: shorter ones are usually ISBNs, part numbers or dates.
+_GAP = r"[\s().\u2010-\u2015-]{0,3}"
 _PHONE_RE = re.compile(
-    r"(?<![\w+])(?:\+[0-9](?:[\s().-]{0,3}[0-9]){7,13}"  # +44 7700 900123
-    r"|0044(?:[\s().-]{0,3}[0-9]){9,10}"
-    r"|\(?0(?:[\s().-]{0,3}[0-9]){9,10})(?![0-9])"  # 07700 900123
+    rf"(?<![0-9+])(?:\+[0-9](?:{_GAP}[0-9]){{7,13}}"  # +44 7700 900123
+    rf"|0044{_GAP}(?:0{_GAP})?[1-357-9](?:{_GAP}[0-9]){{9}}"
+    rf"|44{_GAP}(?:0{_GAP})?7(?:{_GAP}[0-9]){{9}}"  # 447700900123
+    rf"|\(?0[1-357-9](?:{_GAP}[0-9]){{9}})(?![0-9])"  # 07700 900123
 )
-_FULL_POSTCODE_RE = re.compile(r"\b[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}\b")
+# Real UK postcode areas only, and not endings that mean something else on a listing
+# ("M6 5FT", "S9 4GB", "MK3 5TH", "E46 2DR"). A postcode that looks like one of those is missed.
+_POSTCODE_PARTS = (
+    r"\b(?:A[BL]|B[ABDHLNRST]?|C[ABFHMORTVW]|D[ADEGHLNTY]|E[CHNX]?|FK|FY|G[LUY]?|H[ADGPRSUX]"
+    r"|I[GMPV]|JE|K[ATWY]|L[ADELNSU]?|M[EKL]?|N[EGNPRW]?|O[LX]|P[AEHLOR]|R[GHM]"
+    r"|S[AEGKLMNOPRSTWY]?|T[ADFNQRSW]|UB|W[ACDFNRSV]?|YO|ZE)[0-9][A-Z0-9]?",
+    r"(?![0-9](?:GB|TB|FT|LB)|1ST|2ND|3RD|3DS|[4-9]TH|[2-5]DR|[24]WD)"
+    r"[0-9][ABD-HJLNP-UW-Z]{2}\b",
+)
+_FULL_POSTCODE_RE = re.compile(" ".join(_POSTCODE_PARTS), re.IGNORECASE)
+_TIGHT_POSTCODE_RE = re.compile("".join(_POSTCODE_PARTS), re.IGNORECASE)
 
 _BAD_ITEM = (
     "Give the eBay item number, or a full ebay.co.uk or ebay.com item link. "
@@ -178,30 +199,50 @@ class _TextExtractor(HTMLParser):
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in ("script", "style"):
             self._skip += 1
+        elif _BLOCK_TAG_RE.fullmatch(tag):
+            self.parts.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("script", "style") and self._skip:
             self._skip -= 1
+        elif _BLOCK_TAG_RE.fullmatch(tag):
+            self.parts.append(" ")
 
     def handle_data(self, data: str) -> None:
         if not self._skip:
             self.parts.append(data)
 
 
-def _clean(value: Any, limit: int = _TEXT_MAX) -> str:
-    """Seller text without hidden characters or contact details, shortened to ``limit``."""
-    text = re.sub(r"\s+", " ", _HIDDEN_RE.sub("", str(value or ""))).strip()
+def _without_contacts(value: Any) -> str:
+    """Seller text without HTML, hidden characters, emails, phone numbers or postcodes."""
+    extractor = _TextExtractor()
+    extractor.feed(str(value or ""))
+    extractor.close()
+    text = re.sub(r"\s+", " ", _HIDDEN_RE.sub("", "".join(extractor.parts))).strip()
     text = _EMAIL_RE.sub("[email removed]", text)
     text = _PHONE_RE.sub("[phone removed]", text)
-    text = _FULL_POSTCODE_RE.sub("[postcode removed]", text)
+    return _FULL_POSTCODE_RE.sub("[postcode removed]", text)
+
+
+def _shorten(text: str, limit: int) -> str:
     return text if len(text) <= limit else f"{text[:limit]} [shortened]"
 
 
-def _description(html: Any) -> str:
-    extractor = _TextExtractor()
-    extractor.feed(str(html or ""))
-    extractor.close()
-    return _clean(" ".join(extractor.parts), _DESCRIPTION_MAX)
+def _clean(value: Any) -> str:
+    """A title, name or value."""
+    return _shorten(_without_contacts(value), _TEXT_MAX)
+
+
+def _free_text(value: Any, item: dict[str, Any]) -> str:
+    """A description or note, where sellers also name themselves or write SW1A1AA.
+
+    Titles skip these two: model numbers like DL360GE look the same as such a postcode.
+    """
+    text = _TIGHT_POSTCODE_RE.sub("[postcode removed]", _without_contacts(value))
+    if username := (item.get("seller") or {}).get("username"):
+        name = rf"(?<!\w){re.escape(str(username))}(?!\w)"
+        text = re.sub(name, "[seller removed]", text, flags=re.IGNORECASE)
+    return _shorten(text, _DESCRIPTION_MAX)
 
 
 # === MONEY ===
@@ -271,6 +312,8 @@ def _summary(item: dict[str, Any]) -> dict[str, Any]:
             "bids": item.get("bidCount", 0),
             "ends": item.get("itemEndDate"),
         }
+    if "buy_it_now" not in out and "auction" not in out:
+        out["price"] = _show(price)
     return out
 
 
@@ -284,8 +327,12 @@ def _seller(seller: dict[str, Any]) -> dict[str, Any]:
 
 
 def _specifics(item: dict[str, Any]) -> dict[str, str]:
-    aspects = (item.get("localizedAspects") or [])[:_SPECIFICS_MAX]
+    aspects = item.get("localizedAspects") or []
     return {_clean(a.get("name")): _clean(a.get("value")) for a in aspects}
+
+
+def _first(specifics: dict[str, str]) -> dict[str, str]:
+    return dict(list(specifics.items())[:_SPECIFICS_MAX])
 
 
 def _returns(terms: dict[str, Any]) -> str:
@@ -303,14 +350,14 @@ def _detail(item: dict[str, Any], description: Any) -> dict[str, Any]:
     out = {
         **_summary(item),
         "category": _clean(item.get("categoryPath")).replace("|", " > "),
-        "specifics": _specifics(item),
+        "specifics": _first(_specifics(item)),
         "returns": _returns(item.get("returnTerms") or {}),
-        "description": _description(description),
+        "description": _free_text(description, item),
     }
     if item.get("itemEndDate") and "auction" not in out:
         out["ended"] = item["itemEndDate"]  # eBay only dates a Buy It Now listing once it ends
     if item.get("conditionDescription"):
-        out["condition_notes"] = _clean(item["conditionDescription"])
+        out["condition_notes"] = _free_text(item["conditionDescription"], item)
     return out
 
 
@@ -323,10 +370,10 @@ def _variations(items: list[dict[str, Any]]) -> dict[str, Any]:
         if all(specifics.get(name) == value for specifics in every)
     }
     return {
-        "specifics": shared,
+        "specifics": _first(shared),
         "variations": [
             {
-                "specifics": {k: v for k, v in specifics.items() if k not in shared},
+                "specifics": _first({k: v for k, v in specifics.items() if k not in shared}),
                 "price": _show(_money(item.get("price"))),
                 "postage": _cheapest_postage(item)[1],
             }
@@ -334,6 +381,16 @@ def _variations(items: list[dict[str, Any]]) -> dict[str, Any]:
         ][:_VARIATIONS_MAX],
         "variation_count": len(items),
     }
+
+
+async def _listing(reference: dict[str, str]) -> dict[str, Any]:
+    try:
+        found = await _ebay.get(f"{_BROWSE}/item/get_item_by_legacy_id", reference)
+    except EbayError as refusal:
+        if _HAS_VARIATIONS not in refusal.error_ids:
+            raise
+        return await _item_group(reference["legacy_item_id"])
+    return _detail(found, found.get("description"))
 
 
 async def _item_group(item_id: str) -> dict[str, Any]:
@@ -402,7 +459,7 @@ async def _category_details(tree: str, category_id: str) -> dict[str, Any]:
             for aspect in aspects.get("aspects") or []
             if (aspect.get("aspectConstraint") or {}).get("aspectRequired")
         ],
-        "condition_required": bool(policy.get("itemConditionRequired")),
+        "condition_required": policy.get("itemConditionRequired", "unknown"),
         "conditions": [_condition(c) for c in policy.get("itemConditions") or []],
     }
 
@@ -571,14 +628,11 @@ class EbayConnector(NativeConnector):
     async def get_listing(self, *, access_token: str = "", item: str) -> list[dict[str, Any]]:
         reference = _item_reference(item)
         try:
-            found = await _ebay.get(f"{_BROWSE}/item/get_item_by_legacy_id", reference)
-            listing = _detail(found, found.get("description"))
+            listing = await _listing(reference)
         except EbayError as refusal:
             if refusal.error_ids & _NOT_FOUND:
                 raise EbayError("That listing was not found, or it has ended") from None
-            if _HAS_VARIATIONS not in refusal.error_ids:
-                raise
-            listing = await _item_group(reference["legacy_item_id"])
+            raise
         return _reply({"note": _NOTE, "listing": listing})
 
     @native_tool(_SUGGEST_CATEGORY_META)

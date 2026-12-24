@@ -66,8 +66,9 @@ Add `ebay` to `broker.connectors`. Clients connect at `<public_url>proxy/ebay/mc
 - **Process-local state:** the app token is held in memory per process, and the count is a local
   file. With several replicas, each one has its own count.
 - **Personal data:** seller usernames, legal details and addresses are never copied. Emails,
-  phone numbers and full UK postcodes are removed from titles and descriptions by pattern. A
-  name or street written in free text can't be recognised, so it can still appear.
+  phone numbers and full UK postcodes are removed from seller text by pattern, and the seller's
+  username is removed from descriptions. Some can still appear: a name or street, a UK phone
+  number with fewer than 11 digits, or a postcode that reads like a measurement (`M6 5FT`).
 - **Postcode:** sent to eBay only when a search includes one.
 
 ## Errors

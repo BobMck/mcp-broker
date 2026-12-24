@@ -14,6 +14,7 @@ No key, token, search term or response body ever reaches a log line or error mes
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import re
@@ -56,6 +57,7 @@ _ATTEMPTS = 2
 _EXPIRY_MARGIN = timedelta(minutes=5)
 
 _OK = 200
+_NO_CONTENT = 204
 _UNAUTHORIZED = 401
 _FORBIDDEN = 403
 _TOO_MANY = 429
@@ -165,7 +167,10 @@ async def _read_keys(http: httpx.AsyncClient) -> tuple[str, str]:
         reply = await http.get(_METADATA_URL, headers={"Metadata-Flavor": "Google"})
         if reply.status_code != _OK:
             raise EbayError(f"Metadata server refused a token (HTTP {reply.status_code})")
-        headers = {"Authorization": f"Bearer {reply.json()['access_token']}"}
+        try:
+            headers = {"Authorization": f"Bearer {reply.json()['access_token']}"}
+        except (ValueError, KeyError, TypeError):
+            raise EbayError("Metadata server sent a token the broker could not read") from None
         app_id = await _read_secret(http, project, _APP_ID_SECRET, headers)
         cert_id = await _read_secret(http, project, _CERT_ID_SECRET, headers)
     except httpx.HTTPError:
@@ -179,7 +184,10 @@ async def _read_secret(
     reply = await http.get(_SM_ACCESS_URL.format(project=project, name=name), headers=headers)
     if reply.status_code != _OK:
         raise EbayError(f"Secret Manager refused {name} (HTTP {reply.status_code})")
-    return base64.b64decode(reply.json()["payload"]["data"]).decode("utf-8").strip()
+    try:
+        return base64.b64decode(reply.json()["payload"]["data"]).decode("ascii").strip()
+    except (ValueError, KeyError, TypeError):  # their messages can quote part of the key
+        raise EbayError(f"Secret Manager sent {name} in a form the broker could not read") from None
 
 
 # === CLIENT ===
@@ -191,6 +199,7 @@ class EbayClient:
     def __init__(self) -> None:
         self._token = ""
         self._renew_at = datetime.min.replace(tzinfo=UTC)
+        self._renewing = asyncio.Lock()  # so that calls at the same time share one new token
 
     async def get(self, path: str, params: dict[str, str], postcode: str = "") -> dict[str, Any]:
         if not _ALLOWED_PATHS.fullmatch(path):
@@ -204,6 +213,8 @@ class EbayClient:
             reply = await self._send(http, path, params, headers)
         if reply is None:
             raise EbayError("Could not reach eBay. Please try again")
+        if reply.status_code == _NO_CONTENT:  # eBay has nothing for this category
+            return {}
         if reply.status_code != _OK:
             raise _refusal(reply)
         return _json(reply)
@@ -226,14 +237,19 @@ class EbayClient:
                 reply = None
                 continue
             if reply.status_code == _UNAUTHORIZED:
-                self._token = ""
+                if self._token == token:  # another call may have renewed it already
+                    self._token = ""
             elif reply.status_code < _SERVER_ERROR:
                 break
         return reply
 
     async def _app_token(self, http: httpx.AsyncClient) -> str:
-        if self._token and utcnow() < self._renew_at:
+        async with self._renewing:
+            if not self._token or utcnow() >= self._renew_at:
+                await self._renew_token(http)
             return self._token
+
+    async def _renew_token(self, http: httpx.AsyncClient) -> None:
         keys = await _read_keys(http)
         _count_call()
         try:
@@ -247,6 +263,10 @@ class EbayClient:
         if reply.status_code != _OK:
             raise _token_refusal(reply)
         body = _json(reply)
-        self._token = body["access_token"]
-        self._renew_at = utcnow() + timedelta(seconds=int(body["expires_in"])) - _EXPIRY_MARGIN
-        return self._token
+        try:
+            token = body["access_token"].encode("ascii").decode()  # it goes in a header
+            lifetime = timedelta(seconds=int(body["expires_in"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise EbayError("eBay sent an app token the broker could not read") from None
+        self._token = token
+        self._renew_at = utcnow() + lifetime - _EXPIRY_MARGIN
