@@ -115,6 +115,24 @@ class ConsentAccessGateConfig(BaseModel):
         return [email.lower() for email in emails]
 
 
+class LoginAlertConfig(BaseModel):
+    """Telegram alert for every login approved on ``/oauth/authorize``.
+
+    The login only goes through once Telegram has accepted the message, so an alert
+    that has stopped working can't go unnoticed.
+    """
+
+    telegram_bot_token: str = Field(
+        ...,
+        # The token becomes part of the request URL, so nothing else may get in.
+        pattern=r"^[0-9]+:[A-Za-z0-9_-]+$",
+        description="Token of a bot used only for these alerts, as ${VAR}",
+    )
+    telegram_chat_id: int = Field(..., description="The chat that receives the alerts")
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
 class OAuthInboundConfig(BaseModel):
     """Inbound OAuth 2.1 AS settings for claude.ai-style remote MCP clients.
 
@@ -159,6 +177,12 @@ class OAuthInboundConfig(BaseModel):
         default=None,
         description="Require a valid Cloudflare Access JWT on /oauth/authorize (fail closed). "
         "Unset = no origin-side identity check (the edge must provide one).",
+    )
+
+    login_alert: LoginAlertConfig | None = Field(
+        default=None,
+        description="Send a Telegram message for every approved login, and refuse the login "
+        "if it can't be sent. Unset = no alert.",
     )
 
     model_config = ConfigDict(frozen=True, extra="forbid")

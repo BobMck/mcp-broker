@@ -56,6 +56,7 @@ from broker.services.inbound_oauth_helpers import (
     sha256_hex,
     verify_pkce_s256,
 )
+from broker.services.login_alert import LoginAlertError, send_login_alert
 
 # === CONSTANTS ===
 
@@ -360,9 +361,9 @@ class OAuthServerEndpoints:
         connector_or_error = self._resolve_post_redirect_target(params, client_or_error)
         if isinstance(connector_or_error, Response):
             return connector_or_error
-        return await self._dispatch_consent_action(params)
+        return await self._dispatch_consent_action(params, connector_or_error)
 
-    async def _dispatch_consent_action(self, params: dict[str, str]) -> Response:
+    async def _dispatch_consent_action(self, params: dict[str, str], connector: str) -> Response:
         """Route the consent form's `action`: approve mints a code, deny redirects with
         `access_denied`, anything else returns 400.
 
@@ -377,7 +378,28 @@ class OAuthServerEndpoints:
             )
         if action != "approve":
             return _bad_request_html("action must be 'approve' or 'deny'")
+        undelivered = await self._alert_owner(connector)
+        if undelivered is not None:
+            return undelivered
         return await self._mint_authorization_code(params)
+
+    async def _alert_owner(self, connector: str) -> Response | None:
+        """Send the login alert. Returns a refusal page if it could not be delivered.
+
+        No-op unless ``login_alert`` is configured. Runs before the code is minted, so
+        no login gets through without its alert.
+        """
+        if self._config.login_alert is None:
+            return None
+        try:
+            await send_login_alert(self._config.login_alert, connector)
+        except LoginAlertError as exc:
+            audit_log_oauth_event("authorize_alert_failed", reason=str(exc))
+            return _forbidden_html(
+                "The Telegram alert for this login could not be sent, so the login was "
+                "stopped. Nothing was connected."
+            )
+        return None
 
     # --- /oauth/token ---
 

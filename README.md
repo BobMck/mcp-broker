@@ -368,6 +368,11 @@ broker:
     # trusted_proxy_ips:
     #   - 198.51.100.42
 
+    # Telegram message for every approved login. See "Login alerts" below.
+    # login_alert:
+    #   telegram_bot_token: ${BROKER_ALERT_BOT_TOKEN}
+    #   telegram_chat_id: 123456789
+
     # access_token_ttl_seconds: 3600
     # refresh_token_ttl_seconds: 2592000   # 30 days
     # code_ttl_seconds: 60
@@ -421,10 +426,29 @@ If any public endpoint returns 403, the deployment's edge auth is blocking — e
 - **Broker-key revocation cascades**: `DELETE /admin/keys/{app_key}` now also drops the app's `inbound_tokens` and `oauth_codes` rows, so re-provisioning the same `app_key` after a compromise cannot silently regain bearer access.
 - **DCR row growth**: claude.ai re-registers a client on every fresh connection. Rate limit (10 per IP per 15 min) caps volume; for a busy deployment, run `DELETE FROM oauth_clients WHERE created_at < datetime('now', '-30 days')` periodically. (A scheduled cleanup is a v1.5 item.)
 
+### Login alerts (Telegram)
+
+With `broker.oauth.login_alert` set, the broker sends you a Telegram message each time a login is approved on the consent page. The message names the connector. It goes out before the login completes, and **if Telegram doesn't accept it, the login is refused**. That way you notice when alerts stop working. Clients that are already connected are not affected.
+
+1. In Telegram, create a bot with [@BotFather](https://t.me/BotFather) and use it only for these alerts. Telegram has no send-only tokens, so anyone with the token controls the bot.
+2. Open the new bot's chat and press **Start**. A bot can't message you first.
+3. Find your chat ID. This asks for the token without showing it:
+
+   ```bash
+   read -rs TOKEN; curl -sS "https://api.telegram.org/bot$TOKEN/getUpdates" | grep -o '"chat":{"id":[0-9-]*'; unset TOKEN
+   ```
+
+4. Put the token in `.env` as `BROKER_ALERT_BOT_TOKEN`, add the `login_alert` block above with your chat ID, and restart. A missing or malformed token stops the broker at startup.
+
+**If an alert wasn't you:** stop the broker, delete `data/inbound_oauth.db`, and start it again. Every client then has to log in again.
+
+Alerts cover logins on the consent page only. Requests made with a broker key (`X-Broker-Key`) and token refreshes send nothing.
+
 ### Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
+| Approve shows "The Telegram alert for this login could not be sent" | Look for `authorize_alert_failed` in the log. `HTTP 401`: the bot token is wrong or was revoked. `HTTP 400` or `403`: the chat ID is wrong, you haven't pressed Start, or you blocked the bot. A name such as `ConnectTimeout`: the broker can't reach Telegram. |
 | claude.ai shows "Connection failed" with no further detail | Discovery silently failed. Check `WWW-Authenticate` case (`curl -v`). If lowercase, force HTTP/1.1 origin. |
 | `/oauth/authorize` returns 400 `invalid_target` | The `resource` parameter claude.ai sent does not match `{public_url}/proxy/{connector}`. Confirm `broker.public_url` matches the hostname you pasted into claude.ai (including scheme + trailing slash). |
 | `/oauth/token` returns 400 `invalid_grant` after a refresh | Either the refresh token expired, or replay was detected and the family was revoked. Reconnect from claude.ai to re-authorise. |

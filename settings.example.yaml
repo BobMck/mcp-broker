@@ -50,6 +50,11 @@ broker:
   #   allowed_redirect_uris:
   #     - https://claude.ai/api/mcp/auth_callback
   #     - https://claude.com/api/mcp/auth_callback
+  #   # Telegram message for every approved login. If it can't be sent, the login is
+  #   # refused. Set-up steps: README, "Login alerts".
+  #   login_alert:
+  #     telegram_bot_token: ${BROKER_ALERT_BOT_TOKEN}
+  #     telegram_chat_id: 123456789
 
 store:
   backend: sqlite
