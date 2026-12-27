@@ -271,8 +271,10 @@ async def test_search_includes_auctions_and_uses_the_uk_site_by_default(connecto
             "item_country": "GB",
             "seller": {"type": "private", "feedback_score": 52, "positive_percent": "99.1"},
             "url": "https://www.ebay.co.uk/itm/123456789012",
+            "accepts_offers": False,
         }
     ]
+    assert set(result) == {"note", "total_found", "listings", "more_pages", "postage_note"}
 
 
 @pytest.mark.parametrize(
@@ -375,6 +377,162 @@ async def test_postage_and_total(connector, web, options, postage, total) -> Non
     assert listing["buy_it_now"]["total_with_postage"] == total
 
 
+# === OFFERS ===
+
+BUY_NOW = ["FIXED_PRICE"]
+BUY_NOW_OFFERS = ["FIXED_PRICE", "BEST_OFFER"]
+AUCTION_OFFERS = ["AUCTION", "BEST_OFFER"]
+OFFER_ANSWERS = [
+    (BUY_NOW_OFFERS, True),
+    (AUCTION_OFFERS, True),
+    (BUY_NOW, False),
+    (["AUCTION"], False),
+    ([], "unknown"),
+    (None, "unknown"),
+]
+
+
+@pytest.mark.parametrize(("options", "expected"), OFFER_ANSWERS)
+async def test_accepts_offers_is_never_guessed(connector, web, options, expected) -> None:
+    web.get(SEARCH).respond(json=found(summary(buyingOptions=options)))
+    web.get(ITEM).respond(json=detail(buyingOptions=options))
+    result = (await ok(connector, "search_listings", query="lamp"))["listings"][0]
+    listing = (await ok(connector, "get_listing", item="123456789012"))["listing"]
+    assert result["accepts_offers"] == listing["accepts_offers"] == expected
+    assert listing["buying_options"] == (options or "unknown")
+
+
+async def test_accepts_offers_is_unknown_when_ebay_leaves_the_field_out(connector, web) -> None:
+    item = summary()
+    del item["buyingOptions"]
+    web.get(SEARCH).respond(json=found(item))
+    listing = (await ok(connector, "search_listings", query="lamp"))["listings"][0]
+    assert listing["accepts_offers"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({}, "buyingOptions:{BEST_OFFER}"),
+        ({"buying": "all"}, "buyingOptions:{BEST_OFFER}"),
+        ({"buying": "buy_it_now"}, "buyingOptions:{BEST_OFFER}"),
+        ({"buying": "auction"}, "buyingOptions:{AUCTION}"),
+        (
+            {"condition": "used", "uk_only": True, "min_price": 5, "max_price": 20},
+            "buyingOptions:{BEST_OFFER},price:[5.00..20.00],priceCurrency:GBP,"
+            "conditions:{USED},itemLocationCountry:GB",
+        ),
+    ],
+)
+async def test_offers_only_asks_ebay_for_the_closest_match(
+    connector, web, arguments, expected
+) -> None:
+    route = web.get(SEARCH).respond(json=found())
+    await ok(connector, "search_listings", query="lamp", offers_only=True, **arguments)
+    assert sent(route)["filter"] == expected
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("buying", "kept"),
+    [
+        ("all", [BUY_NOW_OFFERS, AUCTION_OFFERS]),
+        ("buy_it_now", [BUY_NOW_OFFERS]),
+        ("auction", [AUCTION_OFFERS]),
+    ],
+)
+async def test_offers_only_results_all_match_the_buying_choice(
+    connector, web, buying, kept
+) -> None:
+    kinds = [BUY_NOW, BUY_NOW_OFFERS, ["AUCTION"], AUCTION_OFFERS, ["BEST_OFFER"], None]
+    items = [summary(title=str(kind), buyingOptions=kind) for kind in kinds]
+    web.get(SEARCH).respond(json=found(*items))
+    result = await ok(connector, "search_listings", query="lamp", buying=buying, offers_only=True)
+    assert [listing["title"] for listing in result["listings"]] == [str(kind) for kind in kept]
+    assert all(listing["accepts_offers"] is True for listing in result["listings"])
+    assert result["removed_from_this_page"] == len(kinds) - len(kept)
+
+
+@pytest.mark.parametrize(
+    ("extra", "kept"),
+    [
+        ({"price": gbp("5.00")}, True),
+        ({"price": gbp("20.00")}, True),
+        ({"price": gbp("4.99")}, False),
+        ({"price": gbp("20.01")}, False),
+        ({"price": {"value": "10.00", "currency": "USD"}}, False),
+        ({"price": None}, False),
+        ({"price": gbp("30.00"), "currentBidPrice": gbp("6.00")}, True),
+        ({"itemLocation": {"country": "DE"}}, False),
+        ({"itemLocation": None}, False),
+    ],
+)
+async def test_offers_only_rechecks_price_and_uk_location(connector, web, extra, kept) -> None:
+    web.get(SEARCH).respond(json=found(summary(**{"buyingOptions": BUY_NOW_OFFERS, **extra})))
+    filters = {"min_price": 5, "max_price": 20, "uk_only": True}
+    result = await ok(connector, "search_listings", query="lamp", offers_only=True, **filters)
+    assert len(result["listings"]) == int(kept)
+    assert result["removed_from_this_page"] == int(not kept)
+
+
+async def test_offers_only_without_other_filters_does_not_apply_them(connector, web) -> None:
+    item = summary(buyingOptions=BUY_NOW_OFFERS, itemLocation={"country": "DE"}, price=None)
+    web.get(SEARCH).respond(json=found(item))
+    result = await ok(connector, "search_listings", query="lamp", offers_only=True)
+    assert len(result["listings"]) == 1
+
+
+async def test_removing_results_keeps_pages_and_counts_honest(connector, web) -> None:
+    items = [summary(buyingOptions=["AUCTION"]) for _ in range(10)]
+    route = web.get(SEARCH).respond(
+        json={"total": 95, "itemSummaries": items, "next": "https://api.ebay.com/x"}
+    )
+    search = {"query": "lamp", "buying": "auction", "limit": 10, "page": 3}
+    result = await ok(connector, "search_listings", offers_only=True, **search)
+    assert (sent(route)["limit"], sent(route)["offset"]) == ("10", "20")
+    assert route.call_count == 1
+    assert result["listings"] == []
+    assert result["removed_from_this_page"] == 10
+    assert result["more_pages"] is True
+    assert result["total_found"] == 95
+    assert "before" in result["offers_note"]
+
+
+async def test_offers_only_false_is_the_same_as_leaving_it_out(connector, web) -> None:
+    items = [summary(buyingOptions=kind) for kind in (BUY_NOW, BUY_NOW_OFFERS, ["AUCTION"])]
+    route = web.get(SEARCH).respond(json=found(*items))
+    default = await ok(connector, "search_listings", query="lamp")
+    before = sent(route)
+    assert await ok(connector, "search_listings", query="lamp", offers_only=False) == default
+    assert sent(route) == before
+    assert len(default["listings"]) == 3
+
+
+async def test_the_tools_explain_offers_and_say_they_cannot_send_one(connector) -> None:
+    reply = await connector.handle_mcp_request(
+        method="tools/list", params={}, request_id=1, access_token=""
+    )
+    tools = {tool["name"]: tool for tool in reply["result"]["tools"]}
+    for name in ("search_listings", "get_listing"):
+        assert "accepts_offers" in tools[name]["description"]
+        assert "cannot send an offer" in tools[name]["description"]
+    offers_only = tools["search_listings"]["inputSchema"]["properties"]["offers_only"]
+    assert (offers_only["type"], offers_only["default"]) == ("boolean", False)
+    assert tools["search_listings"]["inputSchema"]["required"] == ["query"]
+
+
+@pytest.mark.parametrize(
+    ("second", "offers", "options"),
+    [(["BEST_OFFER", "FIXED_PRICE"], True, BUY_NOW_OFFERS), (BUY_NOW, "unknown", "unknown")],
+)
+async def test_variations_must_agree_about_offers(connector, web, second, offers, options) -> None:
+    web.get(ITEM).mock(return_value=ebay_error(400, 11006))
+    items = [detail(buyingOptions=BUY_NOW_OFFERS), detail(buyingOptions=second)]
+    web.get(GROUP).respond(json={"items": items})
+    listing = (await ok(connector, "get_listing", item="123456789012"))["listing"]
+    assert (listing["accepts_offers"], listing["buying_options"]) == (offers, options)
+
+
 async def test_collection_without_postage_is_unknown_but_says_so(connector, web) -> None:
     item = summary(pickupOptions=[{"pickupLocationType": "ARRANGED_LOCATION"}])
     del item["shippingOptions"]
@@ -424,6 +582,9 @@ async def test_no_results(connector, web) -> None:
         {"query": "lamp", "page": 0},
         {"query": "lamp", "limit": 50, "page": 201},
         {"query": "lamp", "uk_only": "yes"},
+        {"query": "lamp", "offers_only": "yes"},
+        {"query": "lamp", "offers_only": 1},
+        {"query": "lamp", "offers_only": None},
         {"query": "lamp", "postcode": "SW1A,x=1"},
     ],
 )

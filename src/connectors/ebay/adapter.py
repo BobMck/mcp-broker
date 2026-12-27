@@ -52,6 +52,9 @@ _NOT_FOUND = frozenset({11001, 11002, 11003, 11004, 11008})
 _HAS_VARIATIONS = 11006
 
 _BUYING = {"all": "AUCTION|FIXED_PRICE", "auction": "AUCTION", "buy_it_now": "FIXED_PRICE"}
+# For offers_only. eBay reads several buying options as "any of these", so ask for the single
+# closest one, and let _matches() check the rest. Few offers are on auctions, so start there.
+_OFFERS_SEARCH = {"all": "BEST_OFFER", "auction": "AUCTION", "buy_it_now": "BEST_OFFER"}
 _CONDITION = {"any": "", "new": "NEW", "used": "USED"}
 _SORT = {
     "best_match": "",
@@ -142,14 +145,14 @@ def _price(value: Any, label: str) -> float:
     return float(value)
 
 
-def _price_filter(low: Any, high: Any) -> list[str]:
+def _price_range(low: Any, high: Any) -> tuple[float, float] | None:
     if low is None and high is None:
-        return []
+        return None
     least = 0.0 if low is None else _price(low, "min_price")
     most = float(_PRICE_MAX) if high is None else _price(high, "max_price")
     if least > most:
         raise EbayError("min_price must not be more than max_price")
-    return [f"price:[{least:.2f}..{most:.2f}]", "priceCurrency:GBP"]
+    return round(least, 2), round(most, 2)
 
 
 def _postcode(value: Any) -> str:
@@ -287,6 +290,30 @@ def _total(price: Money | None, postage: Money | None) -> str:
 # === LISTINGS ===
 
 
+def _buying_options(item: dict[str, Any]) -> list[str] | str:
+    return [_clean(option) for option in item.get("buyingOptions") or []] or "unknown"
+
+
+def _accepts_offers(item: dict[str, Any]) -> bool | str:
+    options = item.get("buyingOptions")
+    return "BEST_OFFER" in options if options else "unknown"
+
+
+def _matches(
+    item: dict[str, Any], buying: str, prices: tuple[float, float] | None, uk_only: bool
+) -> bool:
+    """Whether a result accepts offers and is known to fit the other filters too."""
+    if _accepts_offers(item) is not True or not set(buying.split("|")) & set(item["buyingOptions"]):
+        return False
+    if uk_only and (item.get("itemLocation") or {}).get("country") != "GB":
+        return False
+    if prices is None:
+        return True
+    # eBay's own filter is loose: with a 10.00 minimum it sent items at 9.99 (December 2026).
+    shown = [_money(item.get("price")), _money(item.get("currentBidPrice"))]
+    return any(m and m[1] == "GBP" and prices[0] <= float(m[0]) <= prices[1] for m in shown)
+
+
 def _summary(item: dict[str, Any]) -> dict[str, Any]:
     options = item.get("buyingOptions") or []
     price = _money(item.get("price"))
@@ -299,6 +326,7 @@ def _summary(item: dict[str, Any]) -> dict[str, Any]:
         "postage": postage_text,
         "item_country": (item.get("itemLocation") or {}).get("country"),
         "seller": _seller(item.get("seller") or {}),
+        "accepts_offers": _accepts_offers(item),
     }
     if _ITEM_ID_RE.fullmatch(item_id):
         out["url"] = f"https://www.ebay.co.uk/itm/{item_id}"
@@ -351,6 +379,7 @@ def _returns(terms: dict[str, Any]) -> str:
 def _detail(item: dict[str, Any], description: Any) -> dict[str, Any]:
     out = {
         **_summary(item),
+        "buying_options": _buying_options(item),
         "category": _clean(item.get("categoryPath")).replace("|", " > "),
         "specifics": _first(_specifics(item)),
         "returns": _returns(item.get("returnTerms") or {}),
@@ -404,6 +433,8 @@ async def _item_group(item_id: str) -> dict[str, Any]:
     listing = _detail(items[0], items[0].get("description") or descriptions[0].get("description"))
     listing.pop("buy_it_now", None)  # prices are shown per variation instead
     listing.pop("postage")
+    if len({frozenset(item.get("buyingOptions") or []) for item in items}) > 1:
+        listing["accepts_offers"] = listing["buying_options"] = "unknown"
     return {**listing, **_variations(items)}
 
 
@@ -490,12 +521,22 @@ _SEARCH_POSTAGE_NOTE = (
     "Use get_listing for the delivery price before relying on a total."
 )
 
+_OFFERS = (
+    " accepts_offers says whether the seller takes Best Offers: true, false, or unknown when eBay "
+    "doesn't say. This tool only reports that. It cannot send an offer."
+)
+_OFFERS_ONLY_NOTE = (
+    "Only listings that accept offers and fit your filters are shown. The others were removed "
+    "after eBay's search, so a page can be short or even empty while more_pages is true. Page "
+    "numbers still follow eBay's own pages. total_found is eBay's estimate before the removal."
+)
+
 _SEARCH_LISTINGS_META = NativeToolMeta(
     name="search_listings",
     description=(
         "Search live listings on eBay UK, auctions and Buy It Now together unless you choose one. "
         "Returns price or current bid, postage and the total. Postage marked unknown really is "
-        "unknown: say so, don't treat it as free. " + _SEARCH_POSTAGE_NOTE + _UNTRUSTED
+        "unknown: say so, don't treat it as free. " + _SEARCH_POSTAGE_NOTE + _OFFERS + _UNTRUSTED
     ),
     input_schema={
         "type": "object",
@@ -510,6 +551,14 @@ _SEARCH_LISTINGS_META = NativeToolMeta(
                 "default": False,
                 "description": (
                     "Only items located in the UK. eBay can't filter by the seller's own country."
+                ),
+            },
+            "offers_only": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Only listings that accept offers. Works with every other filter. Pages can be "
+                    "short, above all for auctions: if more_pages is true, try the next page."
                 ),
             },
             "sort": {
@@ -535,8 +584,10 @@ _SEARCH_LISTINGS_META = NativeToolMeta(
 _GET_LISTING_META = NativeToolMeta(
     name="get_listing",
     description=(
-        "Get one eBay listing: price, postage, condition, item specifics, returns, description "
-        "and any variations." + _UNTRUSTED
+        "Get one eBay listing: price, postage, condition, item specifics, returns, description, "
+        "any variations, and buying_options, eBay's full list of ways to buy it."
+        + _OFFERS
+        + _UNTRUSTED
     ),
     input_schema={
         "type": "object",
@@ -596,13 +647,17 @@ class EbayConnector(NativeConnector):
         condition: str = "any",
         buying: str = "all",
         uk_only: bool = False,
+        offers_only: bool = False,
         sort: str = "best_match",
         postcode: str = "",
         limit: int = _LIMIT_DEFAULT,
         page: int = 1,
     ) -> list[dict[str, Any]]:
-        filters = [f"buyingOptions:{{{_choice(buying, _BUYING, 'buying')}}}"]
-        filters += _price_filter(min_price, max_price)
+        wanted_buying = _choice(buying, _BUYING, "buying")
+        ask_for = _OFFERS_SEARCH[buying] if _flag(offers_only, "offers_only") else wanted_buying
+        filters = [f"buyingOptions:{{{ask_for}}}"]
+        if prices := _price_range(min_price, max_price):
+            filters += [f"price:[{prices[0]:.2f}..{prices[1]:.2f}]", "priceCurrency:GBP"]
         if wanted := _choice(condition, _CONDITION, "condition"):
             filters.append(f"conditions:{{{wanted}}}")
         if _flag(uk_only, "uk_only"):
@@ -620,12 +675,20 @@ class EbayConnector(NativeConnector):
         found = await _ebay.get(
             f"{_BROWSE}/item_summary/search", params, postcode=_postcode(postcode)
         )
+        items = found.get("itemSummaries") or []
+        extra = {}
+        if offers_only:
+            kept = [item for item in items if _matches(item, wanted_buying, prices, uk_only)]
+            extra["removed_from_this_page"] = len(items) - len(kept)
+            extra["offers_note"] = _OFFERS_ONLY_NOTE
+            items = kept
         result = {
             "note": _NOTE,
             "total_found": found.get("total", 0),
-            "listings": [_summary(item) for item in found.get("itemSummaries") or []],
+            "listings": [_summary(item) for item in items],
             "more_pages": bool(found.get("next")),
             "postage_note": _SEARCH_POSTAGE_NOTE,
+            **extra,
         }
         if warnings := found.get("warnings"):
             result["ebay_warnings"] = [

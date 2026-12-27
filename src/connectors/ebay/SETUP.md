@@ -67,6 +67,10 @@ Add `ebay` to `broker.connectors`. Clients connect at `<public_url>proxy/ebay/mc
   file. With several replicas, each one has its own count.
 - **Postage in a search can be for Click & Collect:** eBay sends only its lowest figure there, and
   home delivery can cost more. `get_listing` shows the delivery price.
+- **Offers:** `accepts_offers` comes from eBay's `buyingOptions` and is `unknown` when eBay sends
+  none. eBay reads several buying options as "any of these", so `offers_only` checks each result
+  after the search. Pages can be short, and `total_found` is eBay's estimate before that. Nothing
+  here can send an offer.
 - **Personal data:** seller usernames, legal details and addresses are never copied. Emails,
   phone numbers and full UK postcodes are removed from seller text by pattern, and the seller's
   username is removed from descriptions. Some can still appear: a name or street, a UK phone
