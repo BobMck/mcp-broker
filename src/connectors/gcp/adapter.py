@@ -19,7 +19,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -32,7 +32,7 @@ from broker.models.connector_config import ConnectorMeta
 # Link-local metadata address, not metadata.google.internal: the broker runs in
 # a docker bridge network where the hostname may not resolve; the IP always routes.
 _METADATA_TOKEN_URL = (
-    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"  # noqa: S105 -- the metadata server's address, not a token
 )
 _COMPUTE = "https://compute.googleapis.com/compute/v1"
 _LOGGING_URL = "https://logging.googleapis.com/v2/entries:list"
@@ -198,7 +198,7 @@ _LIST_LOG_ENTRIES_META = NativeToolMeta(
     description=(
         "Query recent Cloud Logging entries for the broker project, newest first. "
         "Optionally pass a Cloud Logging filter expression such as 'severity>=ERROR' "
-        'or \'resource.type="gce_instance"\'.'
+        "or 'resource.type=\"gce_instance\"'."
     ),
     input_schema={
         "type": "object",
@@ -330,7 +330,7 @@ class GcpConnector(NativeConnector):
     ) -> list[dict[str, Any]]:
         bounded_hours = max(1, min(int(hours), _MAX_LOG_HOURS))
         page_size = max(1, min(int(max_entries), _MAX_LOG_ENTRIES))
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=bounded_hours)
+        cutoff = datetime.now(UTC) - timedelta(hours=bounded_hours)
         time_filter = f'timestamp >= "{cutoff.isoformat()}"'
         full_filter = f"{time_filter} AND ({log_filter})" if log_filter else time_filter
         body = {
