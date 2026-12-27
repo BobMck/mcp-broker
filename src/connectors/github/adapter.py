@@ -29,5 +29,5 @@ class GitHubConnector(BaseConnector):
         mcp_transport="streamable_http",
         oauth_authorize_url="https://github.com/login/oauth/authorize",
         oauth_token_url="https://github.com/login/oauth/access_token",  # noqa: S106 — endpoint URL, not a password
-        scopes=["repo", "read:org"],
+        scopes=("repo", "read:org"),
     )
