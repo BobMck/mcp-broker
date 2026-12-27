@@ -31,7 +31,7 @@ class FakeAsyncClient:
 
     def __init__(self, **_: Any) -> None: ...
 
-    async def __aenter__(self) -> "FakeAsyncClient":
+    async def __aenter__(self) -> FakeAsyncClient:
         return self
 
     async def __aexit__(self, *_: Any) -> bool:
