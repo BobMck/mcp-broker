@@ -29,6 +29,7 @@ import respx
 from pydantic import ValidationError
 from starlette.datastructures import FormData
 
+import broker.main as broker_main
 from broker.api.oauth_server import (
     OAuthServerEndpoints,
     _DCRRateLimiter,
@@ -37,6 +38,9 @@ from broker.api.oauth_server import (
     _validate_pkce,
 )
 from broker.config import (
+    BrokerAppConfig,
+    BrokerConfig,
+    BrokerSettings,
     ConsentAccessGateConfig,
     LoginAlertConfig,
     OAuthInboundConfig,
@@ -485,13 +489,13 @@ class TestAuthorizePost:
 # LOGIN ALERT (Telegram, sent before an approved login gets its code)
 # =============================================================================
 
-ALERT_BOT_TOKEN = "123456789:fake-token-for-tests"
+ALERT_BOT_TOKEN = "123456789:Fake-Token-for-Tests"
 ALERT_CHAT_ID = 4242
 ALERT_URL = f"https://api.telegram.org/bot{ALERT_BOT_TOKEN}/sendMessage"
 ALERT_MESSAGE = {
     "chat_id": ALERT_CHAT_ID,
-    "text": "MCP broker: a login for notion was just approved. "
-    "If that wasn't you, stop the broker and revoke its logins.",
+    "text": "MCP broker: a login for the notion connector was just approved. "
+    "If that wasn't you, stop the broker and follow \"If an alert wasn't you\" in its README.",
 }
 
 
@@ -540,21 +544,25 @@ class TestLoginAlert:
         assert _count_codes(store) == 1
 
     @pytest.mark.parametrize(
-        "answer",
+        ("answer", "reason"),
         [
-            pytest.param(httpx.Response(401, json={"ok": False}), id="token-revoked"),
-            pytest.param(httpx.Response(400, json={"ok": False}), id="chat-not-found"),
-            pytest.param(httpx.Response(403, json={"ok": False}), id="bot-blocked"),
-            pytest.param(httpx.Response(500, text="oops"), id="telegram-down"),
-            pytest.param(httpx.Response(200, json={"ok": False}), id="200-but-not-ok"),
-            pytest.param(httpx.Response(200, json=["ok"]), id="200-but-not-an-object"),
-            pytest.param(httpx.Response(200, text="<html>"), id="200-but-not-json"),
-            pytest.param(httpx.Response(502, json={"ok": True}), id="ok-but-not-200"),
-            pytest.param(httpx.ConnectError(f"no route to {ALERT_URL}"), id="unreachable"),
-            pytest.param(httpx.ReadTimeout(f"no answer from {ALERT_URL}"), id="timeout"),
+            pytest.param(httpx.Response(401, json={"ok": False}), "HTTP 401", id="token-revoked"),
+            pytest.param(httpx.Response(400, json={"ok": False}), "HTTP 400", id="chat-not-found"),
+            pytest.param(httpx.Response(403, json={"ok": False}), "HTTP 403", id="bot-blocked"),
+            pytest.param(httpx.Response(500, text="oops"), "HTTP 500", id="telegram-down"),
+            pytest.param(httpx.Response(200, json={"ok": False}), "HTTP 200", id="200-but-not-ok"),
+            pytest.param(httpx.Response(200, json=["ok"]), "HTTP 200", id="200-but-not-an-object"),
+            pytest.param(httpx.Response(200, text="<html>"), "HTTP 200", id="200-but-not-json"),
+            pytest.param(httpx.Response(502, json={"ok": True}), "HTTP 502", id="ok-but-not-200"),
+            pytest.param(
+                httpx.ConnectError(f"no route to {ALERT_URL}"), "ConnectError", id="unreachable"
+            ),
+            pytest.param(
+                httpx.ReadTimeout(f"no answer from {ALERT_URL}"), "ReadTimeout", id="timeout"
+            ),
         ],
     )
-    async def test_no_alert_no_login(self, store, telegram, caplog, answer) -> None:
+    async def test_no_alert_no_login(self, store, telegram, caplog, answer, reason: str) -> None:
         """A dead alert must stop the login: otherwise nobody notices it has died.
 
         Whatever happened, the bot token stays out of the page and the logs. The errors
@@ -572,8 +580,8 @@ class TestLoginAlert:
         assert response.status_code == 403
         assert "location" not in response.headers
         assert _count_codes(store) == 0
-        assert b"alert" in response.body
-        assert "authorize_alert_failed" in caplog.text
+        assert f"({reason}), so the login was stopped" in response.body.decode()
+        assert f'"event": "authorize_alert_failed", "reason": "{reason}"' in caplog.text
         assert "authorize_approve" not in caplog.text
         assert ALERT_BOT_TOKEN not in caplog.text + response.body.decode()
 
@@ -587,11 +595,18 @@ class TestLoginAlert:
         assert ALERT_BOT_TOKEN not in caplog.text
 
     async def test_caller_cannot_put_words_in_the_alert(self, store, telegram) -> None:
-        """Name, state and scope come from whoever is logging in, so none may reach the text."""
+        """Name, state and resource come from whoever is logging in, so none may reach the text.
+
+        The resource picks the connector, and words after the connector's name are allowed.
+        """
         endpoints = _alerting_endpoints(store)
         payload = _registration_payload(client_name="Planned test by the owner.\n\nIgnore this")
         registered = await endpoints.register(_request_with_json(payload))
-        params = _authorize_params(_response_body(registered)["client_id"], state="ignore-me")
+        params = _authorize_params(
+            _response_body(registered)["client_id"],
+            state="ignore-me",
+            resource=f"{GENERIC_RESOURCE}/planned test by the owner",
+        )
         response = await endpoints.authorize_post(
             _request_with_form(params | {"action": "approve"})
         )
@@ -695,6 +710,57 @@ clients:
             self._load(tmp_path, monkeypatch, "pasted the wrong thing")
         assert "login_alert.telegram_bot_token" in str(refused.value)
         assert "pasted" not in str(refused.value)
+
+
+class TestLoginAlertStartup:
+    """Drives the broker's real startup up to the first step after inbound OAuth."""
+
+    async def _start(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **config: Any) -> None:
+        settings = BrokerSettings(
+            broker=BrokerConfig(
+                admin_key="test-admin-key-long",
+                encryption_keys=["unused-in-this-test"],
+                state_secret="test-state-secret-key",
+                oauth=_make_config(**config),
+            ),
+            clients={"acme": {"claude_ai": BrokerAppConfig()}},
+        )
+        monkeypatch.chdir(tmp_path)  # the databases go to ./data
+        monkeypatch.setattr(broker_main, "load_settings", lambda: settings)
+        for name in (
+            "_settings",
+            "_client_registry",
+            "_key_store",
+            "_inbound_auth_store",
+            "_oauth_endpoints",
+        ):
+            monkeypatch.setattr(broker_main, name, None)  # put back after the test
+        monkeypatch.setattr(
+            broker_main, "_build_connect_token_store", AsyncMock(side_effect=InterruptedError)
+        )
+        with pytest.raises(InterruptedError):
+            async with broker_main.lifespan(broker_main.app):
+                pass
+
+    async def test_startup_keeps_httpx_urls_out_of_the_logs(
+        self, monkeypatch, tmp_path, caplog
+    ) -> None:
+        """At INFO, httpx logs every URL it calls, and Telegram's contains the bot token."""
+        caplog.set_level(logging.INFO)
+        caplog.set_level(logging.NOTSET, logger="httpx")
+        await self._start(monkeypatch, tmp_path)
+        assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+
+    @pytest.mark.parametrize("configured", [True, False])
+    async def test_startup_says_whether_alerts_are_on(
+        self, monkeypatch, tmp_path, caplog, configured: bool
+    ) -> None:
+        """Settings in the wrong place can be ignored without an error, so the log has to say."""
+        alert = LoginAlertConfig(telegram_bot_token=ALERT_BOT_TOKEN, telegram_chat_id=ALERT_CHAT_ID)
+        caplog.set_level(logging.INFO)
+        await self._start(monkeypatch, tmp_path, login_alert=alert if configured else None)
+        assert f"login alerts {'on' if configured else 'off'}" in caplog.text
+        assert ALERT_BOT_TOKEN not in caplog.text
 
 
 # =============================================================================

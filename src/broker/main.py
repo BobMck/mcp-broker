@@ -384,7 +384,11 @@ async def lifespan(app: FastAPI):  # noqa: PLR0915 — startup sequence, all ste
             public_url=_settings.broker.public_url,
             rate_limiter=rate_limiter,
         )
-        logger.info("[Broker] Inbound OAuth enabled (db=%s)", _settings.broker.oauth.db_path)
+        logger.info(
+            "[Broker] Inbound OAuth enabled (db=%s, login alerts %s)",
+            _settings.broker.oauth.db_path,
+            "on" if _settings.broker.oauth.login_alert else "off",
+        )
 
     # 5. Create connect token store: Firestore (shared, single-use across
     #    instances) or the in-memory default (single-process).

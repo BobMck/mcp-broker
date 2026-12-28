@@ -396,8 +396,9 @@ class OAuthServerEndpoints:
         except LoginAlertError as exc:
             audit_log_oauth_event("authorize_alert_failed", reason=str(exc))
             return _forbidden_html(
-                "The Telegram alert for this login could not be sent, so the login was "
-                "stopped. Nothing was connected."
+                f"Telegram didn't confirm the alert for this login ({exc}), so the login was "
+                "stopped. Nothing was connected. If an alert did arrive just now, it may be from "
+                "this attempt. You can go back and try again."
             )
         return None
 

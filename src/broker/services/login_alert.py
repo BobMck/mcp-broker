@@ -17,7 +17,7 @@ _HTTP_OK = 200
 
 
 class LoginAlertError(Exception):
-    """Telegram did not accept the alert. ``str(exc)`` is a short reason, safe to log."""
+    """Telegram did not accept the alert. ``str(exc)`` is a short reason, safe to show."""
 
 
 async def send_login_alert(config: LoginAlertConfig, connector: str) -> None:
@@ -29,8 +29,9 @@ async def send_login_alert(config: LoginAlertConfig, connector: str) -> None:
     """
     message = {
         "chat_id": config.telegram_chat_id,
-        "text": f"MCP broker: a login for {connector} was just approved. "
-        "If that wasn't you, stop the broker and revoke its logins.",
+        # The quoted heading is in README.md. Keep the two the same.
+        "text": f"MCP broker: a login for the {connector} connector was just approved. "
+        "If that wasn't you, stop the broker and follow \"If an alert wasn't you\" in its README.",
     }
     url = _SEND_URL.format(token=config.telegram_bot_token)
     try:
@@ -39,7 +40,7 @@ async def send_login_alert(config: LoginAlertConfig, connector: str) -> None:
     except httpx.HTTPError as exc:
         raise LoginAlertError(type(exc).__name__) from None
     if response.status_code != _HTTP_OK or not _says_ok(response):
-        raise LoginAlertError(f"Telegram answered HTTP {response.status_code}")
+        raise LoginAlertError(f"HTTP {response.status_code}")
 
 
 def _says_ok(response: httpx.Response) -> bool:

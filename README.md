@@ -432,23 +432,32 @@ With `broker.oauth.login_alert` set, the broker sends you a Telegram message eac
 
 1. In Telegram, create a bot with [@BotFather](https://t.me/BotFather) and use it only for these alerts. Telegram has no send-only tokens, so anyone with the token controls the bot.
 2. Open the new bot's chat and press **Start**. A bot can't message you first.
-3. Find your chat ID. This asks for the token without showing it:
+3. Find your chat ID. Run this, paste the token and press Enter. Nothing shows while it waits:
 
    ```bash
    read -rs TOKEN; curl -sS "https://api.telegram.org/bot$TOKEN/getUpdates" | grep -o '"chat":{"id":[0-9-]*'; unset TOKEN
    ```
 
-4. Put the token in `.env` as `BROKER_ALERT_BOT_TOKEN`, add the `login_alert` block above with your chat ID, and restart. A missing or malformed token stops the broker at startup.
+   The number after `"id":` is your chat ID. If nothing is printed, check the token, send the bot any message and run it again.
+4. Put the token in `.env` as `BROKER_ALERT_BOT_TOKEN`, add the `login_alert` block above with your chat ID, and restart. With Docker, use `docker compose up -d --force-recreate`, because a plain restart keeps the old `.env`. A missing or malformed token stops the broker at startup.
+5. Check that the startup log says `login alerts on`. If it says `off`, the block is in the wrong place in `settings.yaml`. Then log in once and check that the message arrives.
 
-**If an alert wasn't you:** stop the broker, delete `data/inbound_oauth.db`, and start it again. Every client then has to log in again.
+Alerts cover logins on the consent page only. Requests made with a broker key (`X-Broker-Key`) and token refreshes send nothing. Pressing Approve twice sends two messages for one login.
 
-Alerts cover logins on the consent page only. Requests made with a broker key (`X-Broker-Key`) and token refreshes send nothing.
+#### If an alert wasn't you
+
+1. Stop the broker (Docker: `docker compose stop broker`). That cuts everyone off at once.
+2. Close the way they got in, or they can approve again as soon as the broker is back. First change what they signed in with, such as the email password or the passkey. Then end their session. In Cloudflare Access that's **Zero Trust > Team & Resources > Users**: select the user, then **Action > Revoke**.
+3. Delete `data/inbound_oauth.db`. If you back up `data/`, replace that backup too, because restoring an old one brings the logins back.
+4. Start the broker (`docker compose start broker`). Every client then has to log in again.
+
+On the Firestore backend there is no such file. Skip step 3, and call `POST /admin/oauth/revoke/{app_key}` as soon as the broker is running, with the `app_key` from `broker.oauth`.
 
 ### Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
-| Approve shows "The Telegram alert for this login could not be sent" | Look for `authorize_alert_failed` in the log. `HTTP 401`: the bot token is wrong or was revoked. `HTTP 400` or `403`: the chat ID is wrong, you haven't pressed Start, or you blocked the bot. A name such as `ConnectTimeout`: the broker can't reach Telegram. |
+| Approve shows "Telegram didn't confirm the alert for this login" | The reason is in brackets, and in the log under `authorize_alert_failed`. `HTTP 401`: the bot token is wrong or was revoked. `HTTP 400` or `403`: the chat ID is wrong, you haven't pressed Start, or you blocked the bot. `ReadTimeout`: Telegram answered too late, so the message may have arrived anyway. `ConnectError` or `ConnectTimeout`: the broker can't reach Telegram. |
 | claude.ai shows "Connection failed" with no further detail | Discovery silently failed. Check `WWW-Authenticate` case (`curl -v`). If lowercase, force HTTP/1.1 origin. |
 | `/oauth/authorize` returns 400 `invalid_target` | The `resource` parameter claude.ai sent does not match `{public_url}/proxy/{connector}`. Confirm `broker.public_url` matches the hostname you pasted into claude.ai (including scheme + trailing slash). |
 | `/oauth/token` returns 400 `invalid_grant` after a refresh | Either the refresh token expired, or replay was detected and the family was revoked. Reconnect from claude.ai to re-authorise. |
